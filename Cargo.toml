@@ -1,0 +1,28 @@
+[package]
+name = "rarp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Fast ARP scanner for discovering hosts on the local network"
+readme = "README.md"
+keywords = ["arp", "scanner", "network", "security", "discovery"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "rarp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+ipnetwork = "0.20"
+libc = "0.2"
+pnet_datalink = "0.35"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

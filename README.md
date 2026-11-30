@@ -1,0 +1,226 @@
+# rARP
+
+`rarp` is a small, fast ARP scanner written in Rust. It sweeps the local
+Ethernet segment, finds live hosts and their MAC addresses, and flags
+replies that look like ARP spoofing.
+
+I wrote it because I wanted something like `arp-scan` that is one static-ish
+binary, has no runtime dependencies, gives up root once it no longer needs it,
+and produces output I can pipe into `jq` without regex tricks.
+
+```
+$ sudo rarp
+rarp: dropped root, now uid=501 gid=20
+rarp: en0 (a4:83:e7:12:34:56, 192.168.1.23/24) -> 253 addresses, 1000 pps, 2 retries
+IP               MAC                      RTT  FLAGS
+192.168.1.1      f4:92:bf:aa:bb:01    1.12 ms
+192.168.1.10     b8:27:eb:3c:4d:5e    2.87 ms
+192.168.1.14     3e:1f:a0:77:12:9c    4.03 ms  local-mac
+192.168.1.40     00:11:32:0a:0b:0c    0.96 ms  ip-conflict (also: de:ad:be:ef:00:01)
+rarp: 4 host(s) answered themselves, 253 addresses, 751 requests in 2.07s
+rarp: 1 host(s) show signs of ARP spoofing, check the FLAGS column
+```
+
+On a network with proxy ARP (common for office Wi-Fi with client isolation)
+it looks like this instead:
+
+```
+$ sudo rarp
+rarp: en0 (a4:83:e7:5a:10:2c, 10.20.1.37/23) -> 509 addresses, 1000 pps, 2 retries
+IP               MAC                      RTT  FLAGS
+(proxy)          00:1a:1e:7f:00:01    1.40 ms  proxy-arp, answers for 507 addresses in 10.20.0.1 - 10.20.1.254
+10.20.1.142      9a:3c:51:e0:4b:08    3.10 ms  shared-mac,local-mac
+10.20.1.143      9a:3c:51:e0:4b:08    3.22 ms  shared-mac,local-mac
+rarp: 2 host(s) answered themselves, 509 addresses, 1523 requests in 2.84s
+rarp: 00:1a:1e:7f:00:01 answers ARP for 507 addresses: proxy ARP (router / Wi-Fi with client isolation).
+rarp:   507 of them got no reply from the host itself, their real MACs are not visible over ARP (-a lists them)
+```
+
+That is not a bug in the scanner. The access point answers on behalf of every
+address, so ARP simply can't see the clients behind it. `arp -an` shows the
+same picture.
+
+## Features
+
+- Scans a /24 in under two seconds with the default settings. Rate, retries and
+  wait time are all adjustable.
+- Picks the interface behind the default route on its own, or uses `-i`.
+- Targets as CIDR, ranges (`10.0.0.5-10.0.0.80`, `10.0.0.5-80`) or single
+  addresses, mixed and comma separated.
+- Retries go only to hosts that have not answered yet.
+- Keeps listening after every host has answered, so a second, different reply
+  for the same IP still gets caught.
+- Recognises proxy ARP. A MAC answering for a whole range is reported once, and
+  if a host answers for itself next to the proxy, the host's own MAC wins.
+- Drops replies for addresses that haven't been asked yet and counts them
+  separately. That is a cache poisoning pattern, not a live host.
+- Output as an aligned table, JSON or CSV. Results go to stdout and logs to
+  stderr, so pipes stay clean.
+- Runs on Linux, macOS, FreeBSD, OpenBSD, NetBSD and DragonFly.
+
+## Flags in the output
+
+| flag           | meaning |
+|----------------|---------|
+| `proxy-arp`    | Only a proxy answered for this address (see `--proxy-threshold`). The device may or may not exist; its real MAC is hidden. |
+| `ip-conflict`  | More than one MAC answered for this IP. Either a real address conflict or someone is poisoning ARP caches. The other MACs are listed. Proxy replies don't count here. |
+| `shared-mac`   | The same MAC answers for a few IPs (fewer than the proxy threshold). Normal for a host with aliases or a VM host, suspicious otherwise (a classic MITM sign). |
+| `eth-mismatch` | The Ethernet source address differs from the sender address inside the ARP payload. Legitimate stacks don't do that, crafted packets often do. |
+| `local-mac`    | Locally administered address (U/L bit set). Usually a phone with MAC randomisation, a VM or a container. Worth a look on networks where that is not expected. |
+
+None of these prove an attack on their own. Treat them as a reason to look closer.
+
+## Installation
+
+You need Rust 1.85 or newer. The installers build as your user and only call
+`sudo`/`doas` to copy the binary.
+
+```sh
+git clone <repo-url> rARP && cd rARP
+./install.sh                 # detects the OS and calls the right script
+```
+
+Or call the script for your system directly:
+
+| OS | script | notes |
+|----|--------|-------|
+| Linux   | `scripts/install-linux.sh` | `--setcap` lets you run it without sudo, see below |
+| macOS   | `scripts/install-macos.sh` | needs Xcode Command Line Tools |
+| *BSD    | `scripts/install-bsd.sh`   | uses `doas` if there is no `sudo` |
+
+All scripts take `--prefix DIR` (default `/usr/local`) and `--uninstall`.
+
+Building by hand works too:
+
+```sh
+cargo build --release
+sudo install -m 0755 target/release/rarp /usr/local/bin/
+```
+
+## Usage
+
+```sh
+sudo rarp                                   # whole subnet of the default interface
+sudo rarp -i eth1                           # a different interface
+sudo rarp 10.0.0.0/24 10.0.1.1-20           # explicit targets
+sudo rarp -r 200 -R 4 -w 2000               # slow and thorough, for flaky Wi-Fi
+sudo rarp -q -o csv > hosts.csv
+sudo rarp -o json | jq -r '.hosts[] | select(.flags | index("ip-conflict")) | .ip'
+rarp -l                                     # list interfaces, no root needed
+```
+
+| option | default | |
+|--------|---------|---|
+| `-i, --interface <NAME>` | default route | interface to scan from |
+| `-r, --rate <PPS>`       | 1000 | requests per second (1-100000) |
+| `-R, --retries <N>`      | 2    | extra rounds for silent hosts (0-10) |
+| `-w, --wait <MS>`        | 1000 | listen time after the last request |
+| `-o, --output <FORMAT>`  | table | `table`, `json` or `csv` |
+| `-a, --all`              | | list every proxied address instead of one summary row |
+| `--proxy-threshold <N>`  | 8 | a MAC answering for N+ addresses counts as proxy ARP, `0` turns it off |
+| `--max-hosts <N>`        | 65536 | safety limit on the number of targets |
+| `-l, --list-interfaces`  | | list interfaces and exit |
+| `-q, --quiet`            | | no log lines on stderr |
+
+The exit code is 0 on a finished scan (also when nothing answered) and 1 on errors.
+Ctrl-C stops the scan and still prints what was found so far.
+
+### JSON format
+
+```json
+{"interface":"en0","hosts":[
+  {"ip":"192.168.1.40","mac":"00:11:32:0a:0b:0c","rtt_ms":0.961,
+   "flags":["ip-conflict"],"conflicting_macs":["de:ad:be:ef:00:01"]}
+ ],
+ "proxies":[],
+ "unsolicited_replies":0}
+```
+
+JSON and CSV always contain every address, proxied ones included (flag `proxy-arp`).
+`proxies` lists each detected proxy MAC with the number of addresses it answered for.
+
+CSV columns: `ip,mac,rtt_ms,flags,conflicting_macs`. Lists inside a column are
+separated by `;`.
+
+## Privileges
+
+Sending raw Ethernet frames needs root (or `CAP_NET_RAW` on Linux). `rarp` only
+needs it for one thing, opening the socket, and gives it up right after:
+
+- started via `sudo`: switches to the calling user (`SUDO_UID`/`SUDO_GID`);
+- started as plain root: switches to `nobody`;
+- started with file capabilities on Linux: clears all capability sets.
+
+Supplementary groups are dropped too, and the program checks that it can't get
+root back before it continues. All packet parsing happens after that point.
+
+On Linux you can skip sudo altogether:
+
+```sh
+./scripts/install-linux.sh --setcap
+```
+
+Keep in mind that this lets **any** local user run the scanner. On a shared
+machine, restrict the binary to a group:
+
+```sh
+sudo chgrp netadmin /usr/local/bin/rarp && sudo chmod 0750 /usr/local/bin/rarp
+```
+
+## How it works
+
+1. Build one 42-byte ARP who-has frame and patch only the target IP for every request.
+2. A sender thread pushes frames out on an absolute schedule, so the average
+   rate stays exact even when `sleep` is coarse. When the kernel buffer is
+   full (`ENOBUFS`, common on macOS) it backs off instead of failing.
+3. The main thread reads replies from the same socket. A reply only counts if
+   it is a well-formed IPv4-over-Ethernet ARP reply, addressed to our IP,
+   from an address we actually asked, and with a sane unicast sender MAC.
+   Everything else is dropped.
+4. Sender and receiver share two flat atomic arrays: "answered" and "sent at".
+   There are no locks and no allocations on the hot path.
+5. After the last round the receiver keeps listening for `--wait` ms, then
+   the results are sorted and checked for shared MACs.
+
+The interface is opened in non-promiscuous mode, because replies come unicast to us.
+
+## Tuning
+
+- **Wired LAN:** the defaults are fine. `-r 5000` is still polite on gigabit.
+- **Wi-Fi:** sleeping clients and APs that rate limit broadcasts lose replies.
+  Lower the rate and raise the retries: `-r 200 -R 4 -w 2000`.
+- **Large ranges** (/16): about 65k requests per round. Expect a minute or
+  so at 1000 pps. Raise `--max-hosts` if you really mean something bigger.
+
+## Limitations
+
+- IPv4 only. IPv6 uses NDP, which is a different tool.
+- No 802.1Q VLAN tags. Scan from a VLAN subinterface (`eth0.10`) instead.
+- Windows isn't supported.
+- ARP doesn't cross routers. Targets outside the interface subnet will only
+  answer if something on the segment does proxy ARP, and `rarp` warns about them.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -W clippy::pedantic
+```
+
+```
+src/
+  main.rs      entry point, wiring
+  cli.rs       command line
+  iface.rs     interface discovery
+  targets.rs   target parsing and expansion
+  packet.rs    ARP frame building and parsing
+  scanner.rs   sender/receiver loop
+  privs.rs     dropping root and capabilities
+  output.rs    table / json / csv
+scripts/       installers for Linux, macOS, BSD
+```
+
+## Legal
+
+Only scan networks you own or are explicitly allowed to test. ARP scanning is
+noisy and easy to spot by IDS and switch security features.

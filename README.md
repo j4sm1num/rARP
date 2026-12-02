@@ -45,8 +45,12 @@ same picture.
 - Scans a /24 in under two seconds with the default settings. Rate, retries and
   wait time are all adjustable.
 - Picks the interface behind the default route on its own, or uses `-i`.
+  VPN tunnels are skipped, VM and Docker bridges are only a last resort. If no interface is
+  usable, it says why (for example, macOS hiding the real MAC from a process
+  that isn't root).
 - Targets as CIDR, ranges (`10.0.0.5-10.0.0.80`, `10.0.0.5-80`) or single
-  addresses, mixed and comma separated.
+  addresses, mixed and comma separated. Duplicates are removed and the
+  addresses are scanned in ascending order, whatever order they were given in.
 - Retries go only to hosts that have not answered yet.
 - Keeps listening after every host has answered, so a second, different reply
   for the same IP still gets caught.
@@ -58,6 +62,8 @@ same picture.
   unsolicited, a cache poisoning pattern.
 - Output as an aligned table, JSON or CSV. Results go to stdout and logs to
   stderr, so pipes stay clean.
+- Ctrl-C stops the scan within a fraction of a second, even at very low rates,
+  and still prints what was found.
 - Runs on Linux, macOS, FreeBSD, OpenBSD, NetBSD and DragonFly.
 
 ## Flags in the output
@@ -72,10 +78,15 @@ same picture.
 
 None of these prove an attack on their own. Treat them as a reason to look closer.
 
+Besides the per-host flags, the summary on stderr (and `unsolicited_replies` in
+JSON) counts **unsolicited replies**: replies that arrived for an address before
+`rarp` asked for it, and whose MAC the host did not confirm when it was asked.
+Replies to the operating system's own ARP lookups are recognised and ignored.
+
 ## Installation
 
-You need Rust 1.85 or newer. The installers build as your user and only call
-`sudo`/`doas` to copy the binary.
+You need Rust 1.85 or newer (cargo checks this itself). The installer builds as
+your user and only calls `sudo`/`doas` to copy the binary.
 
 ```sh
 git clone <repo-url> rARP && cd rARP
@@ -102,8 +113,11 @@ sudo rarp 10.0.0.0/24 10.0.1.1-20           # explicit targets
 sudo rarp -r 200 -R 4 -w 2000               # slow and thorough, for flaky Wi-Fi
 sudo rarp -q -o csv > hosts.csv
 sudo rarp -o json | jq -r '.hosts[] | select(.flags | index("ip-conflict")) | .ip'
-rarp -l                                     # list interfaces, no root needed
+rarp -l                                     # list interfaces, no root needed*
 ```
+
+\* On macOS a process without root sees `02:00:00:00:00:00` instead of the real
+MAC addresses, so `rarp -l` without sudo may show that placeholder.
 
 | option | default | |
 |--------|---------|---|
@@ -114,13 +128,14 @@ rarp -l                                     # list interfaces, no root needed
 | `-o, --output <FORMAT>`  | table | `table`, `json` or `csv` |
 | `-a, --all`              | | list every proxied address instead of one summary row |
 | `--proxy-threshold <N>`  | 8 | a MAC answering for N+ addresses counts as proxy ARP, `0` turns it off |
-| `--max-hosts <N>`        | 65536 | safety limit on the number of targets |
+| `--max-hosts <N>`        | 65536 | safety limit on the number of targets (up to 16777216) |
 | `-l, --list-interfaces`  | | list interfaces and exit |
 | `-q, --quiet`            | | no log lines on stderr |
 
 The exit code is 0 on a finished scan (also when nothing answered), 1 on errors
 and 130 when the scan was stopped with Ctrl-C. An interrupted scan still prints
-what was found so far, and JSON output marks it with `"interrupted":true`.
+what was found so far, the summary line ends with `(interrupted)`, and JSON
+output marks it with `"interrupted":true`.
 
 ### JSON format
 
@@ -135,7 +150,8 @@ what was found so far, and JSON output marks it with `"interrupted":true`.
 
 JSON and CSV always contain every address, proxied ones included (flag `proxy-arp`).
 `proxies` lists each detected proxy MAC with the number of addresses it answered
-for and the lowest and highest of them (`first`, `last`).
+for and the lowest and highest of them (`first`, `last`). `sent` is the number of
+requests sent, `elapsed_ms` the duration of the scan.
 
 CSV columns: `ip,mac,rtt_ms,flags,conflicting_macs`. Lists inside a column are
 separated by `;`.
@@ -168,18 +184,24 @@ sudo chgrp netadmin /usr/local/bin/rarp && sudo chmod 0750 /usr/local/bin/rarp
 
 ## How it works
 
-1. Build one 42-byte ARP who-has frame and patch only the target IP for every request.
-2. A sender thread pushes frames out on an absolute schedule, so the average
+1. Expand the targets into a sorted list without duplicates. Replies are
+   matched to targets by binary search, so even millions of targets need only
+   a few bytes of state each.
+2. Build one 42-byte ARP who-has frame and patch only the target IP for every request.
+3. A sender thread pushes frames out on an absolute schedule, so the average
    rate stays exact even when `sleep` is coarse. When the kernel buffer is
-   full (`ENOBUFS`, common on macOS) it backs off instead of failing.
-3. The main thread reads replies from the same socket. A reply only counts if
+   full (`ENOBUFS`, common on macOS) it backs off instead of failing. If
+   sending fails for good, the scan ends at once with an error.
+4. The main thread reads replies from the same socket. A reply only counts if
    it is a well-formed IPv4-over-Ethernet ARP reply, addressed to our IP,
-   from an address we actually asked, and with a sane unicast sender MAC.
-   Everything else is dropped.
-4. Sender and receiver share two flat atomic arrays: "answered" and "sent at".
-   There are no locks and no allocations on the hot path.
-5. After the last round the receiver keeps listening for `--wait` ms, then
-   the results are sorted and checked for shared MACs.
+   for one of the targets, and with a sane unicast sender MAC. Replies for
+   targets that have not been asked yet are set aside, not counted.
+5. Sender and receiver share two flat atomic arrays: "answered" and "sent at".
+   There are no locks on the hot path.
+6. After the last round the receiver keeps listening for `--wait` ms. Then the
+   set-aside early replies are compared with what the hosts actually answered,
+   proxies are detected, and the results are checked for conflicts and
+   shared MACs.
 
 The interface is opened in non-promiscuous mode, because replies come unicast to us.
 
@@ -198,6 +220,11 @@ The interface is opened in non-promiscuous mode, because replies come unicast to
 - Windows isn't supported.
 - ARP doesn't cross routers. Targets outside the interface subnet will only
   answer if something on the segment does proxy ARP, and `rarp` warns about them.
+- Proxy ARP is recognised by count (`--proxy-threshold`). On a scan that was
+  interrupted early, or a range smaller than the threshold, a proxy shows up
+  as `shared-mac` instead.
+- On a proxy ARP network the router's own address is listed among the proxied
+  ones: its reply looks exactly like the replies it gives for everybody else.
 
 ## Development
 

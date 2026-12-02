@@ -2,6 +2,8 @@ use std::io::{self, Write};
 
 use clap::ValueEnum;
 
+use crate::oui;
+use crate::packet::Mac;
 use crate::scanner::{Host, Report};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -54,8 +56,28 @@ fn mac_list(h: &Host) -> Vec<String> {
     h.conflicts.iter().map(ToString::to_string).collect()
 }
 
+const VENDOR_WIDTH: usize = 24;
+
+// короткое имя, обрезанное под колонку таблицы
+fn vendor_cell(mac: Mac) -> String {
+    let Some(name) = oui::vendor(mac).map(oui::short) else {
+        return String::new();
+    };
+    if name.chars().count() <= VENDOR_WIDTH {
+        return name.to_string();
+    }
+    let mut s: String = name.chars().take(VENDOR_WIDTH - 1).collect();
+    s.truncate(s.trim_end().len());
+    s.push('~');
+    s
+}
+
 fn table(out: &mut impl Write, report: &Report, all: bool) -> io::Result<()> {
-    writeln!(out, "{:<15}  {:<17}  {:>9}  FLAGS", "IP", "MAC", "RTT")?;
+    writeln!(
+        out,
+        "{:<15}  {:<17}  {:>9}  {:<VENDOR_WIDTH$}  FLAGS",
+        "IP", "MAC", "RTT", "VENDOR"
+    )?;
 
     // без -a прокси схлопывается в одну строку, иначе он забивает весь экран
     let rows: Box<dyn Iterator<Item = &Host>> = if all {
@@ -82,25 +104,49 @@ fn table(out: &mut impl Write, report: &Report, all: bool) -> io::Result<()> {
         if !h.conflicts.is_empty() {
             note = format!("{note} (also: {})", mac_list(h).join(", "));
         }
-        writeln!(out, "{ip:<15}  {:<17}  {rtt:>9}  {note}", h.mac.to_string())?;
+        let line = format!(
+            "{ip:<15}  {:<17}  {rtt:>9}  {:<VENDOR_WIDTH$}  {note}",
+            h.mac.to_string(),
+            vendor_cell(h.mac)
+        );
+        writeln!(out, "{}", line.trim_end())?;
     }
     Ok(())
 }
 
 fn csv(out: &mut impl Write, hosts: &[Host]) -> io::Result<()> {
-    writeln!(out, "ip,mac,rtt_ms,flags,conflicting_macs")?;
+    // vendor последней колонкой, чтобы не сдвигать прежние
+    writeln!(out, "ip,mac,rtt_ms,flags,conflicting_macs,vendor")?;
     for h in hosts {
         writeln!(
             out,
-            "{},{},{:.3},{},{}",
+            "{},{},{:.3},{},{},{}",
             h.ip,
             h.mac,
             rtt_ms(h),
             flags(h).join(";"),
-            mac_list(h).join(";")
+            mac_list(h).join(";"),
+            csv_field(oui::vendor(h.mac).unwrap_or(""))
         )?;
     }
     Ok(())
+}
+
+// в названиях бывают запятые и кавычки ("Apple, Inc.") - по RFC 4180
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn json_vendor(out: &mut impl Write, mac: Mac) -> io::Result<()> {
+    write!(out, ",\"vendor\":")?;
+    match oui::vendor(mac) {
+        Some(v) => json_str(out, v),
+        None => write!(out, "null"),
+    }
 }
 
 fn json(out: &mut impl Write, report: &Report, iface: &str) -> io::Result<()> {
@@ -121,6 +167,7 @@ fn json(out: &mut impl Write, report: &Report, iface: &str) -> io::Result<()> {
         json_list(out, flags(h))?;
         write!(out, ",\"conflicting_macs\":")?;
         json_list(out, mac_list(h))?;
+        json_vendor(out, h.mac)?;
         write!(out, "}}")?;
     }
     write!(out, "],\"proxies\":[")?;
@@ -128,9 +175,11 @@ fn json(out: &mut impl Write, report: &Report, iface: &str) -> io::Result<()> {
         let sep = if i > 0 { "," } else { "" };
         write!(
             out,
-            "{sep}{{\"mac\":\"{}\",\"addresses\":{},\"first\":\"{}\",\"last\":\"{}\"}}",
+            "{sep}{{\"mac\":\"{}\",\"addresses\":{},\"first\":\"{}\",\"last\":\"{}\"",
             p.mac, p.addresses, p.first, p.last
         )?;
+        json_vendor(out, p.mac)?;
+        write!(out, "}}")?;
     }
     writeln!(
         out,
@@ -176,7 +225,8 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
-    const GW: Mac = Mac([0x00, 0xab, 0xcd, 0, 0, 1]);
+    // префикс Apple: в названии есть запятая, проверяю экранирование в CSV
+    const GW: Mac = Mac([0x00, 0x03, 0x93, 0, 0, 1]);
 
     fn host(n: u8, mac: Mac) -> Host {
         Host {
@@ -226,11 +276,11 @@ mod tests {
         assert!(s.starts_with(
             "{\"interface\":\"en\\\"0\",\"hosts\":[{\"ip\":\"10.0.0.2\",\"mac\":\"02:00:00:00:00:02\",\
              \"rtt_ms\":1.500,\"flags\":[\"ip-conflict\",\"local-mac\"],\
-             \"conflicting_macs\":[\"00:11:22:33:44:55\"]},"
+             \"conflicting_macs\":[\"00:11:22:33:44:55\"],\"vendor\":null},"
         ));
         assert!(s.ends_with(
-            "\"proxies\":[{\"mac\":\"00:ab:cd:00:00:01\",\"addresses\":3,\
-             \"first\":\"10.0.0.10\",\"last\":\"10.0.0.12\"}],\
+            "\"proxies\":[{\"mac\":\"00:03:93:00:00:01\",\"addresses\":3,\
+             \"first\":\"10.0.0.10\",\"last\":\"10.0.0.12\",\"vendor\":\"Apple, Inc.\"}],\
              \"unsolicited_replies\":0,\"sent\":7,\"elapsed_ms\":1234,\"interrupted\":true}\n"
         ));
     }
@@ -241,11 +291,11 @@ mod tests {
         assert_eq!(s.lines().count(), 5);
         assert_eq!(
             s.lines().nth(1).unwrap(),
-            "10.0.0.2,02:00:00:00:00:02,1.500,ip-conflict;local-mac,00:11:22:33:44:55"
+            "10.0.0.2,02:00:00:00:00:02,1.500,ip-conflict;local-mac,00:11:22:33:44:55,"
         );
         assert_eq!(
             s.lines().nth(2).unwrap(),
-            "10.0.0.10,00:ab:cd:00:00:01,1.500,proxy-arp,"
+            "10.0.0.10,00:03:93:00:00:01,1.500,proxy-arp,,\"Apple, Inc.\""
         );
     }
 
@@ -254,6 +304,10 @@ mod tests {
         let short = render(Format::Table, false);
         assert_eq!(short.lines().count(), 3);
         assert!(short.contains("(proxy)"));
+        assert!(short.lines().next().unwrap().contains("VENDOR"));
+        // короткое имя без ", Inc."; у local-mac производителя нет
+        assert!(short.lines().nth(2).unwrap().contains("  Apple  "));
+        assert!(!short.lines().nth(1).unwrap().contains("Apple"));
         assert!(short.contains("proxy-arp, answers for 3 addresses in 10.0.0.10 - 10.0.0.12"));
 
         let full = render(Format::Table, true);

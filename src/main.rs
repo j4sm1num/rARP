@@ -3,6 +3,7 @@ compile_error!("rarp supports Linux, macOS and the BSDs only");
 
 mod cli;
 mod iface;
+mod oui;
 mod output;
 mod packet;
 mod privs;

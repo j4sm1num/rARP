@@ -12,11 +12,11 @@ and produces output I can pipe into `jq` without regex tricks.
 $ sudo rarp
 rarp: dropped root, now uid=501 gid=20
 rarp: en0 (a4:83:e7:12:34:56, 192.168.1.23/24) -> 253 addresses, 1000 pps, 2 retries
-IP               MAC                      RTT  FLAGS
-192.168.1.1      f4:92:bf:aa:bb:01    1.12 ms
-192.168.1.10     b8:27:eb:3c:4d:5e    2.87 ms
-192.168.1.14     3e:1f:a0:77:12:9c    4.03 ms  local-mac
-192.168.1.40     00:11:32:0a:0b:0c    0.96 ms  ip-conflict (also: de:ad:be:ef:00:01)
+IP               MAC                      RTT  VENDOR                    FLAGS
+192.168.1.1      f4:92:bf:aa:bb:01    1.12 ms  Ubiquiti
+192.168.1.10     b8:27:eb:3c:4d:5e    2.87 ms  Raspberry Pi Foundation
+192.168.1.14     3e:1f:a0:77:12:9c    4.03 ms                            local-mac
+192.168.1.40     00:11:32:0a:0b:0c    0.96 ms  Synology                  ip-conflict (also: de:ad:be:ef:00:01)
 rarp: 4 host(s) answered themselves, 253 addresses, 751 requests in 2.07s
 rarp: 1 host(s) show signs of ARP spoofing, check the FLAGS column
 ```
@@ -27,10 +27,10 @@ it looks like this instead:
 ```
 $ sudo rarp
 rarp: en0 (a4:83:e7:5a:10:2c, 10.20.1.37/23) -> 509 addresses, 1000 pps, 2 retries
-IP               MAC                      RTT  FLAGS
-(proxy)          00:1a:1e:7f:00:01    1.40 ms  proxy-arp, answers for 507 addresses in 10.20.0.1 - 10.20.1.254
-10.20.1.142      9a:3c:51:e0:4b:08    3.10 ms  shared-mac,local-mac
-10.20.1.143      9a:3c:51:e0:4b:08    3.22 ms  shared-mac,local-mac
+IP               MAC                      RTT  VENDOR                    FLAGS
+(proxy)          00:1a:1e:7f:00:01    1.40 ms  Hewlett Packard Enterpr~  proxy-arp, answers for 507 addresses in 10.20.0.1 - 10.20.1.254
+10.20.1.142      9a:3c:51:e0:4b:08    3.10 ms                            shared-mac,local-mac
+10.20.1.143      9a:3c:51:e0:4b:08    3.22 ms                            shared-mac,local-mac
 rarp: 2 host(s) answered themselves, 509 addresses, 1523 requests in 2.84s
 rarp: 00:1a:1e:7f:00:01 answers ARP for 507 addresses: proxy ARP (router / Wi-Fi with client isolation).
 rarp:   507 of them got no reply from the host itself, their real MACs are not visible over ARP (-a lists them)
@@ -60,6 +60,9 @@ same picture.
   If the host later answers our own request with the same MAC, it was just the
   OS resolving that address for itself; otherwise the reply is counted as
   unsolicited, a cache poisoning pattern.
+- Shows the vendor of every MAC address from the IEEE registry, built into the
+  binary, so it works offline. See
+  [Vendor lookup](#vendor-lookup).
 - Output as an aligned table, JSON or CSV. Results go to stdout and logs to
   stderr, so pipes stay clean.
 - Ctrl-C stops the scan within a fraction of a second, even at very low rates,
@@ -142,7 +145,8 @@ output marks it with `"interrupted":true`.
 ```json
 {"interface":"en0","hosts":[
   {"ip":"192.168.1.40","mac":"00:11:32:0a:0b:0c","rtt_ms":0.961,
-   "flags":["ip-conflict"],"conflicting_macs":["de:ad:be:ef:00:01"]}
+   "flags":["ip-conflict"],"conflicting_macs":["de:ad:be:ef:00:01"],
+   "vendor":"Synology Incorporated"}
  ],
  "proxies":[],
  "unsolicited_replies":0,"sent":751,"elapsed_ms":2071,"interrupted":false}
@@ -151,10 +155,39 @@ output marks it with `"interrupted":true`.
 JSON and CSV always contain every address, proxied ones included (flag `proxy-arp`).
 `proxies` lists each detected proxy MAC with the number of addresses it answered
 for and the lowest and highest of them (`first`, `last`). `sent` is the number of
-requests sent, `elapsed_ms` the duration of the scan.
+requests sent, `elapsed_ms` the duration of the scan. `vendor` (on hosts and
+proxies) is the full organization name from the IEEE registry, or `null`.
 
-CSV columns: `ip,mac,rtt_ms,flags,conflicting_macs`. Lists inside a column are
-separated by `;`.
+CSV columns: `ip,mac,rtt_ms,flags,conflicting_macs,vendor`. Lists inside a column
+are separated by `;`. The vendor is quoted when it contains a comma
+(`"Apple, Inc."`).
+
+### Vendor lookup
+
+The vendor comes from the IEEE registries of MAC prefixes: MA-L (24 bit),
+MA-M (28 bit) and MA-S (36 bit); the longest matching prefix wins. The table
+is compiled into the binary (about 750 KB), so lookups need no files and no
+network. The bundled `data/oui.txt` currently holds the MA-L registry (about
+40 000 prefixes); MA-M and MA-S are picked up as soon as the table is
+regenerated with their CSVs.
+
+- The table column shows a shortened name (`Apple, Inc.` → `Apple`) cut to 24
+  characters; JSON and CSV carry the full name.
+- Locally administered addresses (flag `local-mac`: randomized phone MACs,
+  VMs, containers) have no vendor, because their prefix is not registered.
+- The vendor is whoever registered the prefix, usually the maker of the network
+  chip or the device. A spoofed MAC shows the vendor it imitates.
+
+The data lives in `data/oui.txt` and is refreshed with:
+
+```sh
+./scripts/update-oui.sh                    # download from standards-oui.ieee.org
+./scripts/update-oui.sh oui.csv mam.csv    # or use CSVs downloaded in a browser
+```
+
+IEEE sometimes rejects scripted downloads (HTTP 418). In that case download
+`oui.csv`, `mam.csv` and `oui36.csv` from <https://standards-oui.ieee.org/> in a
+browser and pass them to the script. Rebuild `rarp` afterwards.
 
 ## Privileges
 
@@ -242,7 +275,12 @@ src/
   packet.rs    ARP frame building and parsing
   scanner.rs   sender/receiver loop
   privs.rs     dropping root and capabilities
+  oui.rs       MAC vendor lookup
   output.rs    table / json / csv
+build.rs       compiles data/oui.txt into a compact lookup table
+data/oui.txt   IEEE MAC prefix registry (generated)
+examples/oui_import.rs   IEEE CSV -> data/oui.txt converter
+scripts/update-oui.sh    refreshes data/oui.txt
 install.sh     installer for Linux, macOS, BSD
 ```
 

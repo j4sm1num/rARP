@@ -13,7 +13,7 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -24,7 +24,9 @@ use scanner::{Report, Scanner, Settings};
 fn main() -> ExitCode {
     let args = Args::parse();
     match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Outcome::Finished) => ExitCode::SUCCESS,
+        // как у шелла после SIGINT: скрипт видит, что результат неполный
+        Ok(Outcome::Interrupted) => ExitCode::from(130),
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rarp: {e:#}");
@@ -33,10 +35,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &Args) -> Result<()> {
+enum Outcome {
+    Finished,
+    Interrupted,
+}
+
+fn run(args: &Args) -> Result<Outcome> {
     if args.list_interfaces {
         iface::print_list()?;
-        return Ok(());
+        return Ok(Outcome::Finished);
     }
 
     let iface = iface::select(args.interface.as_deref())?;
@@ -81,26 +88,28 @@ fn run(args: &Args) -> Result<()> {
         wait: Duration::from_millis(args.wait_ms),
         proxy_threshold: args.proxy_threshold,
     };
-    let started = Instant::now();
     let report = scanner.run(&targets.addrs, &settings, &stop)?;
-    let elapsed = started.elapsed();
 
     let mut out = BufWriter::new(io::stdout().lock());
     output::write(&mut out, &report, args.format, &iface.name, args.all)?;
     out.flush()?;
 
     if log {
-        summary(&report, targets.addrs.len(), elapsed, args.all);
+        summary(&report, targets.addrs.len(), args.all);
     }
-    Ok(())
+    Ok(if report.interrupted {
+        Outcome::Interrupted
+    } else {
+        Outcome::Finished
+    })
 }
 
-fn summary(report: &Report, scanned: usize, elapsed: Duration, all: bool) {
+fn summary(report: &Report, scanned: usize, all: bool) {
     let real = report.hosts.iter().filter(|h| !h.proxied).count();
     eprintln!(
         "rarp: {real} host(s) answered themselves, {scanned} addresses, {} requests in {:.2}s{}",
         report.sent,
-        elapsed.as_secs_f64(),
+        report.elapsed.as_secs_f64(),
         if report.interrupted {
             " (interrupted)"
         } else {
@@ -130,7 +139,8 @@ fn summary(report: &Report, scanned: usize, elapsed: Duration, all: bool) {
     }
     if report.unsolicited > 0 {
         eprintln!(
-            "rarp: {} unsolicited ARP replies arrived before we asked, someone may be poisoning caches",
+            "rarp: {} ARP replies arrived before we asked and were not confirmed by the host itself, \
+             someone may be poisoning caches",
             report.unsolicited
         );
     }

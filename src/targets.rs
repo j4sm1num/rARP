@@ -4,7 +4,6 @@
 //   192.168.1.10-50           короткий диапазон по последнему октету
 //   192.168.1.7               один адрес
 
-use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result, bail};
@@ -13,6 +12,7 @@ use ipnetwork::Ipv4Network;
 use crate::iface::Iface;
 
 pub struct Targets {
+    // по возрастанию, без повторов
     pub addrs: Vec<Ipv4Addr>,
     // сколько целей вне подсети интерфейса. ответить им может только proxy ARP,
     // так что обычно это опечатка
@@ -56,16 +56,15 @@ pub fn resolve(specs: &[String], iface: &Iface, limit: u32) -> Result<Targets> {
     } else {
         [own, own]
     };
-    let cap = usize::try_from(total).unwrap_or(0);
-    let mut seen = HashSet::with_capacity(cap);
-    let mut addrs = Vec::with_capacity(cap);
+    // Сортирую и убираю повторы на голых u32: HashSet на миллионах адресов съедает
+    // сотни мегабайт, а сканеру и так нужен отсортированный список (бинарный поиск).
+    let mut nums: Vec<u32> = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
     for (start, end) in ranges {
-        for n in start..=end {
-            if n != own && !skip.contains(&n) && seen.insert(n) {
-                addrs.push(Ipv4Addr::from(n));
-            }
-        }
+        nums.extend((start..=end).filter(|n| *n != own && !skip.contains(n)));
     }
+    nums.sort_unstable();
+    nums.dedup();
+    let addrs: Vec<Ipv4Addr> = nums.into_iter().map(Ipv4Addr::from).collect();
 
     if addrs.is_empty() {
         bail!("nothing to scan");
@@ -155,6 +154,20 @@ mod tests {
         assert_eq!(t.addrs.len(), 253);
         assert!(!t.addrs.contains(&Ipv4Addr::new(10, 0, 0, 0)));
         assert!(!t.addrs.contains(&Ipv4Addr::new(10, 0, 0, 255)));
+    }
+
+    #[test]
+    fn output_is_sorted_regardless_of_input_order() {
+        let t = resolve(
+            &specs(&["10.0.0.50", "10.0.0.3-5", "10.0.0.20"]),
+            &iface("10.0.0.1/24"),
+            100,
+        )
+        .unwrap();
+        let want: Vec<Ipv4Addr> = [3, 4, 5, 20, 50]
+            .map(|n| Ipv4Addr::new(10, 0, 0, n))
+            .to_vec();
+        assert_eq!(t.addrs, want);
     }
 
     #[test]

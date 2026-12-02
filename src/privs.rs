@@ -25,7 +25,10 @@ pub fn drop_root() -> Result<Option<Dropped>> {
 
     let (uid, gid) = match from_sudo() {
         Some(ids) => ids,
-        None => lookup_user(c"nobody")?,
+        None => match from_doas()? {
+            Some(ids) => ids,
+            None => lookup_user(c"nobody")?,
+        },
     };
 
     // порядок важен: группы и gid меняем пока ещё можем, uid последним
@@ -56,6 +59,20 @@ fn from_sudo() -> Option<(libc::uid_t, libc::gid_t)> {
     (uid != 0 && gid != 0).then_some((uid, gid))
 }
 
+// doas (BSD, Alpine) кладёт только имя пользователя. doas из-под root не считается
+fn from_doas() -> Result<Option<(libc::uid_t, libc::gid_t)>> {
+    let Ok(name) = std::env::var("DOAS_USER") else {
+        return Ok(None);
+    };
+    if name.is_empty() || name == "root" {
+        return Ok(None);
+    }
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return Ok(None);
+    };
+    lookup_user(&cname).map(Some)
+}
+
 fn lookup_user(name: &CStr) -> Result<(libc::uid_t, libc::gid_t)> {
     // SAFETY: name - валидная C-строка. getpwnam отдаёт статический буфер,
     // поля копирую сразу, других потоков в этот момент ещё нет.
@@ -68,8 +85,8 @@ fn lookup_user(name: &CStr) -> Result<(libc::uid_t, libc::gid_t)> {
             );
         }
         let (uid, gid) = ((*pw).pw_uid, (*pw).pw_gid);
-        if uid == 0 {
-            bail!("user {} maps to uid 0", name.to_string_lossy());
+        if uid == 0 || gid == 0 {
+            bail!("user {} maps to uid or gid 0", name.to_string_lossy());
         }
         Ok((uid, gid))
     }

@@ -4,6 +4,9 @@
 // Общего у них два плоских массива атомиков по индексу цели: "уже ответил"
 // (чтобы повторы не слать живым) и "когда последний раз спросили" (для RTT).
 // Локов на горячем пути нет.
+//
+// Цели приходят отсортированными и без повторов (см. targets.rs): индекс по IP -
+// бинарный поиск, а не HashMap, иначе на миллионах адресов уходят сотни мегабайт.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -58,9 +61,12 @@ pub struct Report {
     pub hosts: Vec<Host>,
     pub proxies: Vec<Proxy>,
     pub sent: u64,
-    // ответы на адреса, которые мы ещё не спрашивали - подозрительно
+    // Ответы, пришедшие раньше нашего вопроса, MAC из которых хост потом не подтвердил.
+    // Ответы на собственные ARP-запросы ОС сюда не попадают: у них тот же MAC,
+    // что хост назвал нам сам.
     pub unsolicited: u64,
     pub interrupted: bool,
+    pub elapsed: Duration,
 }
 
 impl Report {
@@ -135,7 +141,10 @@ impl Scanner {
         Scanner { tx, rx, mac, ip }
     }
 
+    // targets обязаны быть отсортированы и без повторов
     pub fn run(self, targets: &[Ipv4Addr], cfg: &Settings, stop: &AtomicBool) -> Result<Report> {
+        debug_assert!(targets.windows(2).all(|w| w[0] < w[1]));
+        let started = Instant::now();
         let Scanner {
             mut tx,
             mut rx,
@@ -159,12 +168,16 @@ impl Scanner {
         let (sent, received) = thread::scope(|s| {
             let sender = s.spawn(|| {
                 let r = send_all(tx.as_mut(), mac, ip, targets, cfg, &shared, &halted);
+                if r.is_err() {
+                    // приёмнику незачем дослушивать --wait, скан всё равно провален
+                    abort.store(true, Ordering::Relaxed);
+                }
                 sender_done.store(true, Ordering::Release);
                 r
             });
 
             let mut rcv = Receiver::new(targets, mac, ip, cfg.proxy_threshold, &shared);
-            let r = rcv.drain(rx.as_mut(), cfg.wait, &sender_done, stop);
+            let r = rcv.drain(rx.as_mut(), cfg.wait, &sender_done, &halted);
             if r.is_err() {
                 abort.store(true, Ordering::Relaxed);
             }
@@ -173,9 +186,11 @@ impl Scanner {
             (sent, r.map(|interrupted| (interrupted, rcv)))
         });
 
-        let (interrupted, rcv) = received?;
+        // ошибка отправителя важнее: из-за неё приёмник и остановился
         let sent = sent??;
-        let unsolicited = rcv.unsolicited;
+        let (_, rcv) = received?;
+        let interrupted = stop.load(Ordering::Relaxed);
+        let unsolicited = rcv.unconfirmed_early();
         let (hosts, proxies) = analyze(rcv.into_answers(), cfg.proxy_threshold);
         Ok(Report {
             hosts,
@@ -183,6 +198,7 @@ impl Scanner {
             sent,
             unsolicited,
             interrupted,
+            elapsed: started.elapsed(),
         })
     }
 }
@@ -229,7 +245,9 @@ fn send_all(
             if sh.answered[i].load(Ordering::Relaxed) {
                 continue;
             }
-            pace(&mut next, interval);
+            if !pace(&mut next, interval, halted) {
+                return Ok(sent);
+            }
             packet::set_target(&mut frame, dst);
             // время ставлю ДО отправки, иначе быстрый ответ увидит старое значение
             sh.sent_at[i].store(sh.now_ns(), Ordering::Release);
@@ -246,15 +264,19 @@ fn send_all(
 
 // Держу среднюю скорость по абсолютному расписанию: sleep на каждый пакет
 // слишком грубый на больших rate, поэтому сплю только когда идём с опережением.
-fn pace(next: &mut Instant, interval: Duration) {
+// false = прервали во время ожидания (на -r 1 это целая секунда).
+fn pace(next: &mut Instant, interval: Duration, halted: &dyn Fn() -> bool) -> bool {
     let now = Instant::now();
     if *next > now {
-        thread::sleep(*next - now);
+        if !sleep_unless(*next - now, halted) {
+            return false;
+        }
     } else if now - *next > interval * 64 {
         // застряли (буфер, планировщик) - не догоняем пачкой, сбрасываем расписание
         *next = now;
     }
     *next += interval;
+    true
 }
 
 fn send_frame(tx: &mut dyn DataLinkSender, frame: &[u8]) -> Result<()> {
@@ -305,13 +327,13 @@ struct Answer {
 
 struct Receiver<'a> {
     targets: &'a [Ipv4Addr],
-    index: HashMap<Ipv4Addr, usize>,
-    // все разные MAC, ответившие за адрес, в порядке прихода
-    answers: Vec<Vec<Answer>>,
+    // все разные MAC, ответившие за адрес, в порядке прихода. Только для ответивших
+    answers: HashMap<usize, Vec<Answer>>,
+    // (цель, MAC) ответов, пришедших до нашего запроса
+    early: HashSet<(usize, Mac)>,
     // за какие адреса успел ответить каждый MAC - чтобы ловить прокси прямо во время скана
     by_mac: HashMap<Mac, Vec<usize>>,
     proxy_threshold: usize,
-    unsolicited: u64,
     mac: Mac,
     ip: Ipv4Addr,
     sh: &'a Shared<'a>,
@@ -327,11 +349,10 @@ impl<'a> Receiver<'a> {
     ) -> Self {
         Receiver {
             targets,
-            index: targets.iter().enumerate().map(|(i, a)| (*a, i)).collect(),
-            answers: vec![Vec::new(); targets.len()],
+            answers: HashMap::new(),
+            early: HashSet::new(),
             by_mac: HashMap::new(),
             proxy_threshold,
-            unsolicited: 0,
             mac,
             ip,
             sh,
@@ -347,7 +368,26 @@ impl<'a> Receiver<'a> {
     }
 
     fn has_own_answer(&self, i: usize) -> bool {
-        self.answers[i].iter().any(|a| !self.is_proxy(a.mac))
+        self.answers
+            .get(&i)
+            .is_some_and(|l| l.iter().any(|a| !self.is_proxy(a.mac)))
+    }
+
+    // Ранний ответ сам по себе не атака: ОС могла спросить этот адрес для себя,
+    // и ответ на её запрос пришёл нам. Подозрителен он, только если на наш запрос
+    // этот MAC за этот адрес так и не ответил.
+    fn unconfirmed_early(&self) -> u64 {
+        let n = self
+            .early
+            .iter()
+            .filter(|(i, m)| {
+                !self
+                    .answers
+                    .get(i)
+                    .is_some_and(|l| l.iter().any(|a| a.mac == *m))
+            })
+            .count();
+        u64::try_from(n).unwrap_or(u64::MAX)
     }
 
     // Читаю до `wait` после того, как отправитель закончил.
@@ -358,11 +398,11 @@ impl<'a> Receiver<'a> {
         rx: &mut dyn DataLinkReceiver,
         wait: Duration,
         sender_done: &AtomicBool,
-        stop: &AtomicBool,
+        halted: &dyn Fn() -> bool,
     ) -> Result<bool> {
         let mut deadline: Option<Instant> = None;
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if halted() {
                 return Ok(true);
             }
             if sender_done.load(Ordering::Acquire) {
@@ -394,19 +434,19 @@ impl<'a> Receiver<'a> {
         if r.target_ip != self.ip || r.sender_mac == self.mac || !r.sender_mac.is_valid_host() {
             return;
         }
-        let Some(&i) = self.index.get(&r.sender_ip) else {
+        let Ok(i) = self.targets.binary_search(&r.sender_ip) else {
             return;
         };
 
         let sent = self.sh.sent_at[i].load(Ordering::Acquire);
         if sent == NOT_SENT {
-            // ответ раньше вопроса - кто-то травит кэш. в таблицу не пускаю
-            self.unsolicited += 1;
+            // ответ раньше вопроса: в таблицу не пускаю, разбираюсь в конце скана
+            self.early.insert((i, r.sender_mac));
             return;
         }
 
         let mismatch = r.eth_src != r.sender_mac;
-        let list = &mut self.answers[i];
+        let list = self.answers.entry(i).or_default();
         if let Some(a) = list.iter_mut().find(|a| a.mac == r.sender_mac) {
             a.mismatch |= mismatch;
             return;
@@ -436,11 +476,10 @@ impl<'a> Receiver<'a> {
     }
 
     fn into_answers(self) -> Vec<(Ipv4Addr, Vec<Answer>)> {
-        self.targets
-            .iter()
-            .copied()
-            .zip(self.answers)
-            .filter(|(_, a)| !a.is_empty())
+        let targets = self.targets;
+        self.answers
+            .into_iter()
+            .map(|(i, a)| (targets[i], a))
             .collect()
     }
 }
@@ -468,7 +507,7 @@ fn analyze(
         .iter()
         .filter(|(m, _)| is_proxy(m))
         .map(|(&mac, &addresses)| {
-            // цели идут в порядке из командной строки, не по возрастанию - берём min/max
+            // answers приходят из HashMap в произвольном порядке - берём min/max
             let (first, last) = answers
                 .iter()
                 .filter(|(_, l)| l.iter().any(|a| a.mac == mac))
@@ -653,11 +692,87 @@ mod tests {
     }
 
     #[test]
-    fn proxy_range_ignores_target_order() {
-        let net: Vec<(u8, &[Mac])> = (1..=10).map(|n| (n, &[GW][..])).collect();
-        let targets: Vec<Ipv4Addr> = [7, 9, 1, 10, 3, 2, 4, 5, 6, 8].map(ip).to_vec();
-        let r = scan(&net, &targets, &[]);
-        assert_eq!((r.proxies[0].first, r.proxies[0].last), (ip(1), ip(10)));
+    fn proxy_range_ignores_answer_order() {
+        let a = Answer {
+            mac: GW,
+            rtt: Duration::ZERO,
+            mismatch: false,
+        };
+        let answers = [7, 9, 1, 10, 3, 2, 4, 5, 6, 8]
+            .map(|n| (ip(n), vec![a]))
+            .to_vec();
+        let (_, proxies) = analyze(answers, 8);
+        assert_eq!((proxies[0].first, proxies[0].last), (ip(1), ip(10)));
+    }
+
+    #[test]
+    fn early_reply_confirmed_by_host_is_not_suspicious() {
+        // ОС сама спросила .3 до нас: ответ пришёл раньше нашего запроса, но MAC тот же
+        let os_traffic = packet::reply(mac(3), mac(3), ip(3), ME, MY_IP).to_vec();
+        let r = scan(&[(3, &[mac(3)])], &range(1, 5), &[os_traffic]);
+        assert_eq!(r.unsolicited, 0);
+        assert_eq!(r.hosts.len(), 1);
+    }
+
+    #[test]
+    fn early_reply_with_other_mac_is_suspicious() {
+        let evil = Mac([0xde, 0xad, 0xbe, 0xef, 0, 1]);
+        let fake = packet::reply(evil, evil, ip(3), ME, MY_IP).to_vec();
+        let r = scan(&[(3, &[mac(3)])], &range(1, 5), &[fake.clone(), fake]);
+        assert_eq!(r.unsolicited, 1);
+        assert_eq!(r.hosts[0].mac, mac(3));
+    }
+
+    struct BrokenTx;
+
+    impl DataLinkSender for BrokenTx {
+        fn build_and_send(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: &mut dyn FnMut(&mut [u8]),
+        ) -> Option<io::Result<()>> {
+            unimplemented!()
+        }
+
+        fn send_to(
+            &mut self,
+            _: &[u8],
+            _: Option<pnet_datalink::NetworkInterface>,
+        ) -> Option<io::Result<()>> {
+            Some(Err(io::ErrorKind::PermissionDenied.into()))
+        }
+    }
+
+    #[test]
+    fn send_error_stops_receiver_early() {
+        let (_wtx, wrx) = mpsc::channel();
+        let rx = FakeRx {
+            wire: wrx,
+            buf: Vec::new(),
+        };
+        let cfg = Settings {
+            rate: 1000,
+            retries: 0,
+            wait: Duration::from_secs(30),
+            proxy_threshold: 8,
+        };
+        let started = Instant::now();
+        let r = Scanner::from_parts(Box::new(BrokenTx), Box::new(rx), ME, MY_IP).run(
+            &range(1, 5),
+            &cfg,
+            &AtomicBool::new(false),
+        );
+        assert!(r.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pace_wakes_up_on_stop() {
+        let mut next = Instant::now() + Duration::from_secs(10);
+        let started = Instant::now();
+        assert!(!pace(&mut next, Duration::from_secs(1), &|| true));
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

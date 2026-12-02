@@ -38,20 +38,36 @@ pub fn select(name: Option<&str>) -> Result<Iface> {
         return check(raw);
     }
 
-    let mut candidates: Vec<Iface> = all.into_iter().filter_map(|i| check(i).ok()).collect();
-
     // connect() на UDP ничего не шлёт, просто спрашивает у ядра маршрут.
-    // С full-tunnel VPN тут вернётся адрес туннеля - он отфильтрован выше, идём дальше.
-    if let Some(src) = default_route_source() {
-        if let Some(pos) = candidates.iter().position(|c| c.ip == src) {
-            return Ok(candidates.swap_remove(pos));
+    // С full-tunnel VPN тут вернётся адрес туннеля - он отфильтрован ниже, идём дальше.
+    let src = default_route_source();
+    let mut default_err = None;
+    let mut candidates = Vec::new();
+    let mut fallback_err = None;
+    for raw in all {
+        let v4 = ipv4_of(&raw);
+        let routed = src.is_some_and(|s| v4.is_some_and(|n| n.ip() == s));
+        // обычный физический интерфейс с адресом - его отказ тоже стоит показать
+        let plausible = v4.is_some()
+            && !is_virtual(&raw.name)
+            && !raw.is_loopback()
+            && !raw.is_point_to_point();
+        match check(raw) {
+            Ok(i) if routed => return Ok(i),
+            Ok(i) => candidates.push(i),
+            // причина отказа для интерфейса с маршрутом - самая полезная подсказка
+            Err(e) if routed => default_err = Some(e),
+            Err(e) if plausible && fallback_err.is_none() => fallback_err = Some(e),
+            Err(_) => {}
         }
     }
 
     candidates.retain(|c| c.net.prefix() < 31);
     candidates.sort_by_key(|c| (is_virtual(&c.name), !c.raw.is_running()));
     candidates.into_iter().next().ok_or_else(|| {
-        anyhow!("no usable interface found, pick one with -i (see --list-interfaces)")
+        default_err.or(fallback_err).unwrap_or_else(|| {
+            anyhow!("no usable interface found, pick one with -i (see --list-interfaces)")
+        })
     })
 }
 

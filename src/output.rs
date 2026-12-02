@@ -128,11 +128,18 @@ fn json(out: &mut impl Write, report: &Report, iface: &str) -> io::Result<()> {
         let sep = if i > 0 { "," } else { "" };
         write!(
             out,
-            "{sep}{{\"mac\":\"{}\",\"addresses\":{}}}",
-            p.mac, p.addresses
+            "{sep}{{\"mac\":\"{}\",\"addresses\":{},\"first\":\"{}\",\"last\":\"{}\"}}",
+            p.mac, p.addresses, p.first, p.last
         )?;
     }
-    writeln!(out, "],\"unsolicited_replies\":{}}}", report.unsolicited)
+    writeln!(
+        out,
+        "],\"unsolicited_replies\":{},\"sent\":{},\"elapsed_ms\":{},\"interrupted\":{}}}",
+        report.unsolicited,
+        report.sent,
+        report.elapsed.as_millis(),
+        report.interrupted
+    )
 }
 
 // внутри только IP, MAC и наши теги - экранировать там нечего
@@ -200,9 +207,10 @@ mod tests {
                 first: Ipv4Addr::new(10, 0, 0, 10),
                 last: Ipv4Addr::new(10, 0, 0, 12),
             }],
-            sent: 0,
+            sent: 7,
             unsolicited: 0,
-            interrupted: false,
+            interrupted: true,
+            elapsed: Duration::from_millis(1234),
         }
     }
 
@@ -221,7 +229,9 @@ mod tests {
              \"conflicting_macs\":[\"00:11:22:33:44:55\"]},"
         ));
         assert!(s.ends_with(
-            "\"proxies\":[{\"mac\":\"00:ab:cd:00:00:01\",\"addresses\":3}],\"unsolicited_replies\":0}\n"
+            "\"proxies\":[{\"mac\":\"00:ab:cd:00:00:01\",\"addresses\":3,\
+             \"first\":\"10.0.0.10\",\"last\":\"10.0.0.12\"}],\
+             \"unsolicited_replies\":0,\"sent\":7,\"elapsed_ms\":1234,\"interrupted\":true}\n"
         ));
     }
 

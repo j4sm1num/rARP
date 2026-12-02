@@ -52,8 +52,10 @@ same picture.
   for the same IP still gets caught.
 - Recognises proxy ARP. A MAC answering for a whole range is reported once, and
   if a host answers for itself next to the proxy, the host's own MAC wins.
-- Drops replies for addresses that haven't been asked yet and counts them
-  separately. That is a cache poisoning pattern, not a live host.
+- Keeps replies for addresses that haven't been asked yet out of the table.
+  If the host later answers our own request with the same MAC, it was just the
+  OS resolving that address for itself; otherwise the reply is counted as
+  unsolicited, a cache poisoning pattern.
 - Output as an aligned table, JSON or CSV. Results go to stdout and logs to
   stderr, so pipes stay clean.
 - Runs on Linux, macOS, FreeBSD, OpenBSD, NetBSD and DragonFly.
@@ -77,18 +79,12 @@ You need Rust 1.85 or newer. The installers build as your user and only call
 
 ```sh
 git clone <repo-url> rARP && cd rARP
-./install.sh                 # detects the OS and calls the right script
+./install.sh                 # Linux, macOS, FreeBSD, OpenBSD, NetBSD, DragonFly
 ```
 
-Or call the script for your system directly:
-
-| OS | script | notes |
-|----|--------|-------|
-| Linux   | `scripts/install-linux.sh` | `--setcap` lets you run it without sudo, see below |
-| macOS   | `scripts/install-macos.sh` | needs Xcode Command Line Tools |
-| *BSD    | `scripts/install-bsd.sh`   | uses `doas` if there is no `sudo` |
-
-All scripts take `--prefix DIR` (default `/usr/local`) and `--uninstall`.
+Options: `--prefix DIR` (default `/usr/local`), `--uninstall`, and on Linux
+`--setcap` to run without sudo (see below). It uses `doas` if there is no `sudo`.
+macOS needs the Xcode Command Line Tools for the linker.
 
 Building by hand works too:
 
@@ -122,8 +118,9 @@ rarp -l                                     # list interfaces, no root needed
 | `-l, --list-interfaces`  | | list interfaces and exit |
 | `-q, --quiet`            | | no log lines on stderr |
 
-The exit code is 0 on a finished scan (also when nothing answered) and 1 on errors.
-Ctrl-C stops the scan and still prints what was found so far.
+The exit code is 0 on a finished scan (also when nothing answered), 1 on errors
+and 130 when the scan was stopped with Ctrl-C. An interrupted scan still prints
+what was found so far, and JSON output marks it with `"interrupted":true`.
 
 ### JSON format
 
@@ -133,11 +130,12 @@ Ctrl-C stops the scan and still prints what was found so far.
    "flags":["ip-conflict"],"conflicting_macs":["de:ad:be:ef:00:01"]}
  ],
  "proxies":[],
- "unsolicited_replies":0}
+ "unsolicited_replies":0,"sent":751,"elapsed_ms":2071,"interrupted":false}
 ```
 
 JSON and CSV always contain every address, proxied ones included (flag `proxy-arp`).
-`proxies` lists each detected proxy MAC with the number of addresses it answered for.
+`proxies` lists each detected proxy MAC with the number of addresses it answered
+for and the lowest and highest of them (`first`, `last`).
 
 CSV columns: `ip,mac,rtt_ms,flags,conflicting_macs`. Lists inside a column are
 separated by `;`.
@@ -147,7 +145,8 @@ separated by `;`.
 Sending raw Ethernet frames needs root (or `CAP_NET_RAW` on Linux). `rarp` only
 needs it for one thing, opening the socket, and gives it up right after:
 
-- started via `sudo`: switches to the calling user (`SUDO_UID`/`SUDO_GID`);
+- started via `sudo` or `doas`: switches to the calling user (`SUDO_UID`/`SUDO_GID`
+  or `DOAS_USER`);
 - started as plain root: switches to `nobody`;
 - started with file capabilities on Linux: clears all capability sets.
 
@@ -157,7 +156,7 @@ root back before it continues. All packet parsing happens after that point.
 On Linux you can skip sudo altogether:
 
 ```sh
-./scripts/install-linux.sh --setcap
+./install.sh --setcap
 ```
 
 Keep in mind that this lets **any** local user run the scanner. On a shared
@@ -204,7 +203,7 @@ The interface is opened in non-promiscuous mode, because replies come unicast to
 
 ```sh
 cargo test
-cargo clippy --all-targets -- -W clippy::pedantic
+cargo clippy --all-targets    # pedantic lints are enabled in Cargo.toml
 ```
 
 ```
@@ -217,7 +216,7 @@ src/
   scanner.rs   sender/receiver loop
   privs.rs     dropping root and capabilities
   output.rs    table / json / csv
-scripts/       installers for Linux, macOS, BSD
+install.sh     installer for Linux, macOS, BSD
 ```
 
 ## Legal

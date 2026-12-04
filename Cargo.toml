@@ -8,10 +8,6 @@ readme = "README.md"
 keywords = ["arp", "scanner", "network", "security", "discovery"]
 categories = ["command-line-utilities", "network-programming"]
 
-[[bin]]
-name = "rarp"
-path = "src/main.rs"
-
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -21,10 +17,10 @@ libc = "0.2"
 pnet_datalink = "0.35"
 
 [profile.release]
-opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

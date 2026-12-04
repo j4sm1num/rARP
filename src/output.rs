@@ -4,7 +4,7 @@ use clap::ValueEnum;
 
 use crate::oui;
 use crate::packet::Mac;
-use crate::scanner::{Host, Report};
+use crate::report::{Host, Report};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -56,6 +56,13 @@ fn mac_list(h: &Host) -> Vec<String> {
     h.conflicts.iter().map(ToString::to_string).collect()
 }
 
+// ">" - ответил только после повтора, реальный RTT больше
+fn rtt_cell(h: &Host) -> String {
+    let mark = if h.rtt_exact { "" } else { ">" };
+    format!("{mark}{:.2} ms", rtt_ms(h))
+}
+
+const RTT_WIDTH: usize = 10;
 const VENDOR_WIDTH: usize = 24;
 
 // короткое имя, обрезанное под колонку таблицы
@@ -75,19 +82,13 @@ fn vendor_cell(mac: Mac) -> String {
 fn table(out: &mut impl Write, report: &Report, all: bool) -> io::Result<()> {
     writeln!(
         out,
-        "{:<15}  {:<17}  {:>9}  {:<VENDOR_WIDTH$}  FLAGS",
+        "{:<15}  {:<17}  {:>RTT_WIDTH$}  {:<VENDOR_WIDTH$}  FLAGS",
         "IP", "MAC", "RTT", "VENDOR"
     )?;
 
     // без -a прокси схлопывается в одну строку, иначе он забивает весь экран
-    let rows: Box<dyn Iterator<Item = &Host>> = if all {
-        Box::new(report.hosts.iter())
-    } else {
-        Box::new(report.visible())
-    };
-
-    for h in rows {
-        let rtt = format!("{:.2} ms", rtt_ms(h));
+    for h in report.visible(all) {
+        let rtt = rtt_cell(h);
         let mut ip = h.ip.to_string();
         let mut note = flags(h).join(",");
         // в схлопнутой строке IP хоста нет смысла - это просто первый адрес из тех,
@@ -105,7 +106,7 @@ fn table(out: &mut impl Write, report: &Report, all: bool) -> io::Result<()> {
             note = format!("{note} (also: {})", mac_list(h).join(", "));
         }
         let line = format!(
-            "{ip:<15}  {:<17}  {rtt:>9}  {:<VENDOR_WIDTH$}  {note}",
+            "{ip:<15}  {:<17}  {rtt:>RTT_WIDTH$}  {:<VENDOR_WIDTH$}  {note}",
             h.mac.to_string(),
             vendor_cell(h.mac)
         );
@@ -115,18 +116,19 @@ fn table(out: &mut impl Write, report: &Report, all: bool) -> io::Result<()> {
 }
 
 fn csv(out: &mut impl Write, hosts: &[Host]) -> io::Result<()> {
-    // vendor последней колонкой, чтобы не сдвигать прежние
-    writeln!(out, "ip,mac,rtt_ms,flags,conflicting_macs,vendor")?;
+    // новые колонки только в конец, чтобы не сдвигать прежние
+    writeln!(out, "ip,mac,rtt_ms,flags,conflicting_macs,vendor,rtt_exact")?;
     for h in hosts {
         writeln!(
             out,
-            "{},{},{:.3},{},{},{}",
+            "{},{},{:.3},{},{},{},{}",
             h.ip,
             h.mac,
             rtt_ms(h),
             flags(h).join(";"),
             mac_list(h).join(";"),
-            csv_field(oui::vendor(h.mac).unwrap_or(""))
+            csv_field(oui::vendor(h.mac).unwrap_or("")),
+            h.rtt_exact
         )?;
     }
     Ok(())
@@ -159,10 +161,11 @@ fn json(out: &mut impl Write, report: &Report, iface: &str) -> io::Result<()> {
         }
         write!(
             out,
-            "{{\"ip\":\"{}\",\"mac\":\"{}\",\"rtt_ms\":{:.3},\"flags\":",
+            "{{\"ip\":\"{}\",\"mac\":\"{}\",\"rtt_ms\":{:.3},\"rtt_exact\":{},\"flags\":",
             h.ip,
             h.mac,
-            rtt_ms(h)
+            rtt_ms(h),
+            h.rtt_exact
         )?;
         json_list(out, flags(h))?;
         write!(out, ",\"conflicting_macs\":")?;
@@ -183,8 +186,9 @@ fn json(out: &mut impl Write, report: &Report, iface: &str) -> io::Result<()> {
     }
     writeln!(
         out,
-        "],\"unsolicited_replies\":{},\"sent\":{},\"elapsed_ms\":{},\"interrupted\":{}}}",
+        "],\"unsolicited_replies\":{},\"ignored_replies\":{},\"sent\":{},\"elapsed_ms\":{},\"interrupted\":{}}}",
         report.unsolicited,
+        report.ignored,
         report.sent,
         report.elapsed.as_millis(),
         report.interrupted
@@ -221,7 +225,7 @@ fn json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::packet::Mac;
-    use crate::scanner::Proxy;
+    use crate::report::Proxy;
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
@@ -233,6 +237,7 @@ mod tests {
             ip: Ipv4Addr::new(10, 0, 0, n),
             mac,
             rtt: Duration::from_micros(1500),
+            rtt_exact: true,
             conflicts: vec![],
             header_mismatch: false,
             shared_mac: false,
@@ -259,6 +264,7 @@ mod tests {
             }],
             sent: 7,
             unsolicited: 0,
+            ignored: 0,
             interrupted: true,
             elapsed: Duration::from_millis(1234),
         }
@@ -275,14 +281,25 @@ mod tests {
         let s = render(Format::Json, false);
         assert!(s.starts_with(
             "{\"interface\":\"en\\\"0\",\"hosts\":[{\"ip\":\"10.0.0.2\",\"mac\":\"02:00:00:00:00:02\",\
-             \"rtt_ms\":1.500,\"flags\":[\"ip-conflict\",\"local-mac\"],\
+             \"rtt_ms\":1.500,\"rtt_exact\":true,\"flags\":[\"ip-conflict\",\"local-mac\"],\
              \"conflicting_macs\":[\"00:11:22:33:44:55\"],\"vendor\":null},"
         ));
         assert!(s.ends_with(
             "\"proxies\":[{\"mac\":\"00:03:93:00:00:01\",\"addresses\":3,\
              \"first\":\"10.0.0.10\",\"last\":\"10.0.0.12\",\"vendor\":\"Apple, Inc.\"}],\
-             \"unsolicited_replies\":0,\"sent\":7,\"elapsed_ms\":1234,\"interrupted\":true}\n"
+             \"unsolicited_replies\":0,\"ignored_replies\":0,\"sent\":7,\"elapsed_ms\":1234,\
+             \"interrupted\":true}\n"
         ));
+    }
+
+    #[test]
+    fn inexact_rtt_is_marked() {
+        let mut h = host(2, GW);
+        h.rtt = Duration::from_millis(101);
+        assert_eq!(rtt_cell(&h), "101.00 ms");
+        h.rtt_exact = false;
+        assert_eq!(rtt_cell(&h), ">101.00 ms");
+        assert!(rtt_cell(&h).len() <= RTT_WIDTH);
     }
 
     #[test]
@@ -291,11 +308,11 @@ mod tests {
         assert_eq!(s.lines().count(), 5);
         assert_eq!(
             s.lines().nth(1).unwrap(),
-            "10.0.0.2,02:00:00:00:00:02,1.500,ip-conflict;local-mac,00:11:22:33:44:55,"
+            "10.0.0.2,02:00:00:00:00:02,1.500,ip-conflict;local-mac,00:11:22:33:44:55,,true"
         );
         assert_eq!(
             s.lines().nth(2).unwrap(),
-            "10.0.0.10,00:03:93:00:00:01,1.500,proxy-arp,,\"Apple, Inc.\""
+            "10.0.0.10,00:03:93:00:00:01,1.500,proxy-arp,,\"Apple, Inc.\",true"
         );
     }
 

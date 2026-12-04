@@ -12,12 +12,13 @@ and produces output I can pipe into `jq` without regex tricks.
 $ sudo rarp
 rarp: dropped root, now uid=501 gid=20
 rarp: en0 (a4:83:e7:12:34:56, 192.168.1.23/24) -> 253 addresses, 1000 pps, 2 retries
-IP               MAC                      RTT  VENDOR                    FLAGS
-192.168.1.1      f4:92:bf:aa:bb:01    1.12 ms  Ubiquiti
-192.168.1.10     b8:27:eb:3c:4d:5e    2.87 ms  Raspberry Pi Foundation
-192.168.1.14     3e:1f:a0:77:12:9c    4.03 ms                            local-mac
-192.168.1.40     00:11:32:0a:0b:0c    0.96 ms  Synology                  ip-conflict (also: de:ad:be:ef:00:01)
-rarp: 4 host(s) answered themselves, 253 addresses, 751 requests in 2.07s
+IP               MAC                       RTT  VENDOR                    FLAGS
+192.168.1.1      f4:92:bf:aa:bb:01     1.12 ms  Ubiquiti
+192.168.1.10     b8:27:eb:3c:4d:5e     2.87 ms  Raspberry Pi Foundation
+192.168.1.14     3e:1f:a0:77:12:9c   >41.03 ms                            local-mac
+192.168.1.40     00:11:32:0a:0b:0c     0.96 ms  Synology                  ip-conflict (also: de:ad:be:ef:00:01)
+rarp: 4 host(s) answered themselves, 253 addresses, 751 requests in 1.27s
+rarp: an RTT marked with > is a lower bound: the host only answered after a retry
 rarp: 1 host(s) show signs of ARP spoofing, check the FLAGS column
 ```
 
@@ -27,11 +28,11 @@ it looks like this instead:
 ```
 $ sudo rarp
 rarp: en0 (a4:83:e7:5a:10:2c, 10.20.1.37/23) -> 509 addresses, 1000 pps, 2 retries
-IP               MAC                      RTT  VENDOR                    FLAGS
-(proxy)          00:1a:1e:7f:00:01    1.40 ms  Hewlett Packard Enterpr~  proxy-arp, answers for 507 addresses in 10.20.0.1 - 10.20.1.254
-10.20.1.142      9a:3c:51:e0:4b:08    3.10 ms                            shared-mac,local-mac
-10.20.1.143      9a:3c:51:e0:4b:08    3.22 ms                            shared-mac,local-mac
-rarp: 2 host(s) answered themselves, 509 addresses, 1523 requests in 2.84s
+IP               MAC                       RTT  VENDOR                    FLAGS
+(proxy)          00:1a:1e:7f:00:01     1.40 ms  Hewlett Packard Enterpr~  proxy-arp, answers for 507 addresses in 10.20.0.1 - 10.20.1.254
+10.20.1.142      9a:3c:51:e0:4b:08     3.10 ms                            shared-mac,local-mac
+10.20.1.143      9a:3c:51:e0:4b:08     3.22 ms                            shared-mac,local-mac
+rarp: 2 host(s) answered themselves, 509 addresses, 1523 requests in 2.04s
 rarp: 00:1a:1e:7f:00:01 answers ARP for 507 addresses: proxy ARP (router / Wi-Fi with client isolation).
 rarp:   507 of them got no reply from the host itself, their real MACs are not visible over ARP (-a lists them)
 ```
@@ -42,18 +43,30 @@ same picture.
 
 ## Features
 
-- Scans a /24 in under two seconds with the default settings. Rate, retries and
-  wait time are all adjustable.
+- Scans a /24 in about 1.3 seconds with the default settings (three rounds at
+  1000 pps). Rate, retries and wait time are all adjustable.
 - Picks the interface behind the default route on its own, or uses `-i`.
   VPN tunnels are skipped, VM and Docker bridges are only a last resort. If no interface is
   usable, it says why (for example, macOS hiding the real MAC from a process
   that isn't root).
+- Interfaces with several IPv4 addresses work: by default the subnet of the
+  address the default route goes out from is scanned, and explicit targets are
+  asked from whichever own address shares their subnet.
 - Targets as CIDR, ranges (`10.0.0.5-10.0.0.80`, `10.0.0.5-80`) or single
   addresses, mixed and comma separated. Duplicates are removed and the
   addresses are scanned in ascending order, whatever order they were given in.
 - Retries go only to hosts that have not answered yet.
 - Keeps listening after every host has answered, so a second, different reply
-  for the same IP still gets caught.
+  for the same IP still gets caught. The pause between rounds and the final
+  listening time follow the slowest RTT seen: a fast wired LAN is done quickly,
+  sleepy Wi-Fi clients get more time. `--full-wait` always listens the whole
+  `--wait`.
+- RTT is measured from the request the reply belongs to. If a host only answered
+  after a retry, there is no telling which request it was answering, so the RTT
+  is shown as a lower bound (`>41.03 ms`, `"rtt_exact": false` in JSON).
+- A flood of fake replies can't eat memory: at most 16 MACs are kept per address,
+  the rest are only counted (`ignored_replies`).
+- Shows progress on stderr while scanning, when stderr is a terminal.
 - Recognises proxy ARP. A MAC answering for a whole range is reported once, and
   if a host answers for itself next to the proxy, the host's own MAC wins.
 - Keeps replies for addresses that haven't been asked yet out of the table.
@@ -127,13 +140,14 @@ MAC addresses, so `rarp -l` without sudo may show that placeholder.
 | `-i, --interface <NAME>` | default route | interface to scan from |
 | `-r, --rate <PPS>`       | 1000 | requests per second (1-100000) |
 | `-R, --retries <N>`      | 2    | extra rounds for silent hosts (0-10) |
-| `-w, --wait <MS>`        | 1000 | listen time after the last request |
+| `-w, --wait <MS>`        | 1000 | longest listen time after the last request; stops earlier once the network is quiet |
+| `--full-wait`            | | always listen for the whole `--wait` (to catch late spoofed replies) |
 | `-o, --output <FORMAT>`  | table | `table`, `json` or `csv` |
 | `-a, --all`              | | list every proxied address instead of one summary row |
-| `--proxy-threshold <N>`  | 8 | a MAC answering for N+ addresses counts as proxy ARP, `0` turns it off |
+| `--proxy-threshold <N>`  | 8 | a MAC answering for N+ addresses counts as proxy ARP, `0` turns it off (`1` is rejected) |
 | `--max-hosts <N>`        | 65536 | safety limit on the number of targets (up to 16777216) |
 | `-l, --list-interfaces`  | | list interfaces and exit |
-| `-q, --quiet`            | | no log lines on stderr |
+| `-q, --quiet`            | | no progress or log lines on stderr |
 
 The exit code is 0 on a finished scan (also when nothing answered), 1 on errors
 and 130 when the scan was stopped with Ctrl-C. An interrupted scan still prints
@@ -144,12 +158,13 @@ output marks it with `"interrupted":true`.
 
 ```json
 {"interface":"en0","hosts":[
-  {"ip":"192.168.1.40","mac":"00:11:32:0a:0b:0c","rtt_ms":0.961,
+  {"ip":"192.168.1.40","mac":"00:11:32:0a:0b:0c","rtt_ms":0.961,"rtt_exact":true,
    "flags":["ip-conflict"],"conflicting_macs":["de:ad:be:ef:00:01"],
    "vendor":"Synology Incorporated"}
  ],
  "proxies":[],
- "unsolicited_replies":0,"sent":751,"elapsed_ms":2071,"interrupted":false}
+ "unsolicited_replies":0,"ignored_replies":0,"sent":751,"elapsed_ms":1268,
+ "interrupted":false}
 ```
 
 JSON and CSV always contain every address, proxied ones included (flag `proxy-arp`).
@@ -157,10 +172,12 @@ JSON and CSV always contain every address, proxied ones included (flag `proxy-ar
 for and the lowest and highest of them (`first`, `last`). `sent` is the number of
 requests sent, `elapsed_ms` the duration of the scan. `vendor` (on hosts and
 proxies) is the full organization name from the IEEE registry, or `null`.
+`rtt_exact` is `false` when the host only answered after a retry and `rtt_ms`
+is a lower bound. `ignored_replies` counts replies dropped by the flood limit.
 
-CSV columns: `ip,mac,rtt_ms,flags,conflicting_macs,vendor`. Lists inside a column
-are separated by `;`. The vendor is quoted when it contains a comma
-(`"Apple, Inc."`).
+CSV columns: `ip,mac,rtt_ms,flags,conflicting_macs,vendor,rtt_exact`. New
+columns are only ever added at the end. Lists inside a column are separated by
+`;`. The vendor is quoted when it contains a comma (`"Apple, Inc."`).
 
 ### Vendor lookup
 
@@ -196,7 +213,8 @@ needs it for one thing, opening the socket, and gives it up right after:
 
 - started via `sudo` or `doas`: switches to the calling user (`SUDO_UID`/`SUDO_GID`
   or `DOAS_USER`);
-- started as plain root: switches to `nobody`;
+- installed setuid root: switches back to the real uid/gid of whoever ran it;
+- started as plain root: switches to `nobody` (and says so if that user is missing);
 - started with file capabilities on Linux: clears all capability sets.
 
 Supplementary groups are dropped too, and the program checks that it can't get
@@ -229,12 +247,17 @@ sudo chgrp netadmin /usr/local/bin/rarp && sudo chmod 0750 /usr/local/bin/rarp
    it is a well-formed IPv4-over-Ethernet ARP reply, addressed to our IP,
    for one of the targets, and with a sane unicast sender MAC. Replies for
    targets that have not been asked yet are set aside, not counted.
-5. Sender and receiver share two flat atomic arrays: "answered" and "sent at".
-   There are no locks on the hot path.
-6. After the last round the receiver keeps listening for `--wait` ms. Then the
+5. Sender and receiver share two flat atomic arrays: per-target flags
+   ("answered", "asked more than once") and "last asked at", plus the slowest
+   RTT seen so far. There are no locks on the hot path.
+6. The pause between rounds is twice the slowest RTT (150 ms to 1 s). After the
+   last round the receiver listens until nothing has arrived for three times the
+   slowest RTT (at least 200 ms), and never longer than `--wait`. Then the
    set-aside early replies are compared with what the hosts actually answered,
    proxies are detected, and the results are checked for conflicts and
    shared MACs.
+7. On macOS and the BSDs the BPF read buffer grows with `--rate` (64 to 256 KiB),
+   so bursts of replies at high rates are not dropped.
 
 The interface is opened in non-promiscuous mode, because replies come unicast to us.
 

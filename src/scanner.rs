@@ -1,17 +1,15 @@
-// Сам скан.
+// Сам скан: один поток шлёт запросы, текущий читает ответы. Общее у них -
+// атомики по индексу цели (ответил / переспрашивали / когда спросили), локов нет.
 //
-// Отдельный поток шлёт запросы с заданной скоростью, текущий поток читает ответы.
-// Общего у них два плоских массива атомиков по индексу цели: "уже ответил"
-// (чтобы повторы не слать живым) и "когда последний раз спросили" (для RTT).
-// Локов на горячем пути нет.
+// Цели уже отсортированы, так что IP -> индекс ищу бинарным поиском.
+// HashMap на паре миллионов адресов съел бы сотни мегабайт.
 //
-// Цели приходят отсортированными и без повторов (см. targets.rs): индекс по IP -
-// бинарный поиск, а не HashMap, иначе на миллионах адресов уходят сотни мегабайт.
+// Что делать с ответами дальше - в report.rs.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,74 +18,38 @@ use pnet_datalink::{Channel, Config, DataLinkReceiver, DataLinkSender};
 
 use crate::iface::Iface;
 use crate::packet::{self, Mac};
+use crate::privs;
+use crate::report::{self, Answer, Report};
 
-// пауза между раундами, чтобы поздние ответы успели прийти до повтора
-const ROUND_GAP: Duration = Duration::from_millis(150);
+// пауза перед повтором, чтобы долетели поздние ответы. Тянется за самым
+// долгим RTT: спящему wifi-клиенту 150 мс бывает мало
+const ROUND_GAP_MIN: Duration = Duration::from_millis(150);
+const ROUND_GAP_MAX: Duration = Duration::from_secs(1);
+// столько тишины после последнего запроса - и всё, заканчиваем (если не --full-wait)
+const QUIET_MIN: Duration = Duration::from_millis(200);
 // как часто приёмник просыпается проверить дедлайн и Ctrl-C
 const POLL: Duration = Duration::from_millis(50);
+const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const SEND_ATTEMPTS: u32 = 20;
 // 0 в sent_at = "ещё не спрашивали"
 const NOT_SENT: u64 = 0;
+// флаги цели
+const ANSWERED: u8 = 1;
+const RETRIED: u8 = 2;
+// больше этого не храню, только считаю: флуд случайными MAC иначе раздует память
+const MAX_MACS_PER_IP: usize = 16;
+const MAX_EARLY: usize = 65_536;
 
 pub struct Settings {
     pub rate: u32,      // запросов в секунду
     pub retries: u8,    // доп. раунды для молчащих
-    pub wait: Duration, // сколько слушать после последнего запроса
+    pub wait: Duration, // сколько максимум слушать после последнего запроса
+    // слушать весь wait, даже если сеть давно затихла
+    pub full_wait: bool,
     // MAC, ответивший за столько адресов и больше, считаю proxy ARP. 0 - выключено.
     pub proxy_threshold: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct Host {
-    pub ip: Ipv4Addr,
-    pub mac: Mac,
-    pub rtt: Duration,
-    pub conflicts: Vec<Mac>,   // другие MAC, которые тоже заявили этот IP
-    pub header_mismatch: bool, // src в ethernet != sha в ARP
-    pub shared_mac: bool,      // этот же MAC отвечает ещё за пару адресов
-    pub proxied: bool,         // за адрес ответил только прокси, реальный MAC не виден
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Proxy {
-    pub mac: Mac,
-    pub addresses: usize,
-    // крайние адреса, за которые он ответил - для вывода
-    pub first: Ipv4Addr,
-    pub last: Ipv4Addr,
-}
-
-pub struct Report {
-    pub hosts: Vec<Host>,
-    pub proxies: Vec<Proxy>,
-    pub sent: u64,
-    // Ответы, пришедшие раньше нашего вопроса, MAC из которых хост потом не подтвердил.
-    // Ответы на собственные ARP-запросы ОС сюда не попадают: у них тот же MAC,
-    // что хост назвал нам сам.
-    pub unsolicited: u64,
-    pub interrupted: bool,
-    pub elapsed: Duration,
-}
-
-impl Report {
-    // хосты, которые стоит показать человеку: реальные + по одной строке на прокси
-    pub fn visible(&self) -> impl Iterator<Item = &Host> {
-        let mut seen = HashSet::new();
-        self.hosts
-            .iter()
-            .filter(move |h| !h.proxied || seen.insert(h.mac))
-    }
-
-    pub fn proxy_for(&self, mac: Mac) -> Option<&Proxy> {
-        self.proxies.iter().find(|p| p.mac == mac)
-    }
-
-    pub fn suspicious(&self) -> usize {
-        self.hosts
-            .iter()
-            .filter(|h| !h.conflicts.is_empty() || h.header_mismatch)
-            .count()
-    }
+    // строка прогресса в stderr
+    pub progress: bool,
 }
 
 pub struct Scanner {
@@ -98,11 +60,12 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    // Единственное место, где нужны права.
-    pub fn open(iface: &Iface) -> Result<Self> {
+    // Единственное место, где нужны права. `ip` - наш адрес в той подсети,
+    // которую сканируем (у интерфейса их может быть несколько).
+    pub fn open(iface: &Iface, ip: Ipv4Addr, rate: u32) -> Result<Self> {
         let cfg = Config {
             read_timeout: Some(POLL),
-            read_buffer_size: 1 << 16,
+            read_buffer_size: read_buffer_size(rate),
             write_buffer_size: 1 << 12,
             // ответы приходят юникастом нам, чужой трафик не нужен
             promiscuous: false,
@@ -111,11 +74,10 @@ impl Scanner {
 
         let chan = pnet_datalink::channel(&iface.raw, cfg).map_err(|e| {
             // на macOS без root тут ENOENT, а не EACCES, так что смотрю на euid
-            // SAFETY: обычный сисколл без аргументов
-            let hint = if unsafe { libc::geteuid() } != 0 {
-                " (needs root, or cap_net_raw on Linux)"
-            } else {
+            let hint = if privs::is_root() {
                 ""
+            } else {
+                " (needs root, or cap_net_raw on Linux)"
             };
             anyhow!("cannot open {}: {e}{hint}", iface.name)
         })?;
@@ -125,7 +87,7 @@ impl Scanner {
                 tx,
                 rx,
                 mac: iface.mac,
-                ip: iface.ip,
+                ip,
             }),
             _ => bail!("{} is not an Ethernet interface", iface.name),
         }
@@ -153,15 +115,17 @@ impl Scanner {
         } = self;
         let n = targets.len();
 
-        let answered: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+        let flags: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(0)).collect();
         let sent_at: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(NOT_SENT)).collect();
         let sender_done = AtomicBool::new(false);
         let abort = AtomicBool::new(false);
 
         let shared = Shared {
-            answered: &answered,
+            flags: &flags,
             sent_at: &sent_at,
             epoch: Instant::now(),
+            max_rtt_ns: AtomicU64::new(0),
+            position: AtomicU64::new(0),
         };
         let halted = || stop.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed);
 
@@ -176,8 +140,8 @@ impl Scanner {
                 r
             });
 
-            let mut rcv = Receiver::new(targets, mac, ip, cfg.proxy_threshold, &shared);
-            let r = rcv.drain(rx.as_mut(), cfg.wait, &sender_done, &halted);
+            let mut rcv = Receiver::new(targets, mac, ip, cfg, &shared);
+            let r = rcv.drain(rx.as_mut(), &sender_done, &halted);
             if r.is_err() {
                 abort.store(true, Ordering::Relaxed);
             }
@@ -191,22 +155,36 @@ impl Scanner {
         let (_, rcv) = received?;
         let interrupted = stop.load(Ordering::Relaxed);
         let unsolicited = rcv.unconfirmed_early();
-        let (hosts, proxies) = analyze(rcv.into_answers(), cfg.proxy_threshold);
+        let ignored = rcv.ignored;
+        let (hosts, proxies) = report::analyze(rcv.into_answers(), cfg.proxy_threshold);
         Ok(Report {
             hosts,
             proxies,
             sent,
             unsolicited,
+            ignored,
             interrupted,
             elapsed: started.elapsed(),
         })
     }
 }
 
+// На macOS/BSD это размер BPF-буфера. На большом rate 64К не хватает и ответы
+// теряются. Выше 256К не лезу: если ядро урежет буфер (debug.bpf_maxbufsize),
+// pnet получит EINVAL на каждом read.
+fn read_buffer_size(rate: u32) -> usize {
+    // примерно 100 мс ответов, по 128 байт на кадр с заголовком BPF
+    (usize::try_from(rate).unwrap_or(usize::MAX) * 128 / 10).clamp(1 << 16, 1 << 18)
+}
+
 struct Shared<'a> {
-    answered: &'a [AtomicBool],
+    flags: &'a [AtomicU8],
     sent_at: &'a [AtomicU64],
     epoch: Instant,
+    // самый долгий RTT, что видели: по нему подстраиваются паузы
+    max_rtt_ns: AtomicU64,
+    // где сейчас отправитель: раунд в старших 32 битах, сколько целей пройдено в младших
+    position: AtomicU64,
 }
 
 impl Shared<'_> {
@@ -215,6 +193,14 @@ impl Shared<'_> {
         u64::try_from(self.epoch.elapsed().as_nanos())
             .unwrap_or(u64::MAX)
             .max(1)
+    }
+
+    fn max_rtt(&self) -> Duration {
+        Duration::from_nanos(self.max_rtt_ns.load(Ordering::Relaxed))
+    }
+
+    fn round_gap(&self) -> Duration {
+        (self.max_rtt() * 2).clamp(ROUND_GAP_MIN, ROUND_GAP_MAX)
     }
 }
 
@@ -233,7 +219,7 @@ fn send_all(
     let mut sent = 0u64;
 
     for round in 0..=cfg.retries {
-        if round > 0 && !sleep_unless(ROUND_GAP, halted) {
+        if round > 0 && !sleep_unless(sh.round_gap(), halted) {
             break;
         }
 
@@ -242,14 +228,21 @@ fn send_all(
             if halted() {
                 return Ok(sent);
             }
-            if sh.answered[i].load(Ordering::Relaxed) {
+            sh.position
+                .store(u64::from(round) << 32 | (i as u64 + 1), Ordering::Relaxed);
+            if sh.flags[i].load(Ordering::Relaxed) & ANSWERED != 0 {
                 continue;
             }
             if !pace(&mut next, interval, halted) {
                 return Ok(sent);
             }
             packet::set_target(&mut frame, dst);
-            // время ставлю ДО отправки, иначе быстрый ответ увидит старое значение
+            if sh.sent_at[i].load(Ordering::Relaxed) != NOT_SENT {
+                // переспрашиваем - теперь не понять, на какой запрос придёт ответ.
+                // флаг раньше времени, иначе приёмник увидит новое время без флага
+                sh.flags[i].fetch_or(RETRIED, Ordering::Relaxed);
+            }
+            // время пишу до отправки, а то быстрый ответ прилетит раньше
             sh.sent_at[i].store(sh.now_ns(), Ordering::Release);
             send_frame(tx, &frame)?;
             sent += 1;
@@ -318,13 +311,6 @@ fn sleep_unless(total: Duration, halted: &dyn Fn() -> bool) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Answer {
-    mac: Mac,
-    rtt: Duration,
-    mismatch: bool,
-}
-
 struct Receiver<'a> {
     targets: &'a [Ipv4Addr],
     // все разные MAC, ответившие за адрес, в порядке прихода. Только для ответивших
@@ -333,7 +319,12 @@ struct Receiver<'a> {
     early: HashSet<(usize, Mac)>,
     // за какие адреса успел ответить каждый MAC - чтобы ловить прокси прямо во время скана
     by_mac: HashMap<Mac, Vec<usize>>,
-    proxy_threshold: usize,
+    // ответы, отброшенные из-за MAX_MACS_PER_IP / MAX_EARLY
+    ignored: u64,
+    // когда пришёл последний ответ от кого-то из целей
+    last_reply: Option<Instant>,
+    progress_shown: bool,
+    cfg: &'a Settings,
     mac: Mac,
     ip: Ipv4Addr,
     sh: &'a Shared<'a>,
@@ -344,7 +335,7 @@ impl<'a> Receiver<'a> {
         targets: &'a [Ipv4Addr],
         mac: Mac,
         ip: Ipv4Addr,
-        proxy_threshold: usize,
+        cfg: &'a Settings,
         sh: &'a Shared<'a>,
     ) -> Self {
         Receiver {
@@ -352,7 +343,10 @@ impl<'a> Receiver<'a> {
             answers: HashMap::new(),
             early: HashSet::new(),
             by_mac: HashMap::new(),
-            proxy_threshold,
+            ignored: 0,
+            last_reply: None,
+            progress_shown: false,
+            cfg,
             mac,
             ip,
             sh,
@@ -360,11 +354,11 @@ impl<'a> Receiver<'a> {
     }
 
     fn is_proxy(&self, m: Mac) -> bool {
-        self.proxy_threshold > 0
+        self.cfg.proxy_threshold > 0
             && self
                 .by_mac
                 .get(&m)
-                .is_some_and(|v| v.len() >= self.proxy_threshold)
+                .is_some_and(|v| v.len() >= self.cfg.proxy_threshold)
     }
 
     fn has_own_answer(&self, i: usize) -> bool {
@@ -373,9 +367,8 @@ impl<'a> Receiver<'a> {
             .is_some_and(|l| l.iter().any(|a| !self.is_proxy(a.mac)))
     }
 
-    // Ранний ответ сам по себе не атака: ОС могла спросить этот адрес для себя,
-    // и ответ на её запрос пришёл нам. Подозрителен он, только если на наш запрос
-    // этот MAC за этот адрес так и не ответил.
+    // Ранний ответ - ещё не атака, часто это ответ на ARP-запрос самой ОС.
+    // Подозрительно, только если на наш запрос этот MAC потом так и не ответил.
     fn unconfirmed_early(&self) -> u64 {
         let n = self
             .early
@@ -390,26 +383,47 @@ impl<'a> Receiver<'a> {
         u64::try_from(n).unwrap_or(u64::MAX)
     }
 
-    // Читаю до `wait` после того, как отправитель закончил.
-    // Раньше не выхожу, даже если ответили все: второй ответ с другим MAC
-    // как раз то, что надо поймать.
+    // Слушаю, пока идёт отправка, и потом до `wait`. Даже если ответили все,
+    // не выхожу: интересен как раз второй ответ с другим MAC. Но если всё
+    // затихло, сидеть дальше смысла нет (кроме --full-wait).
     fn drain(
         &mut self,
         rx: &mut dyn DataLinkReceiver,
-        wait: Duration,
         sender_done: &AtomicBool,
         halted: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        let mut deadline: Option<Instant> = None;
+        let r = self.drain_inner(rx, sender_done, halted);
+        if self.progress_shown {
+            // стираю строку прогресса, чтобы она не мешалась с итогами
+            let _ = write!(io::stderr(), "\r\x1b[K");
+        }
+        r
+    }
+
+    fn drain_inner(
+        &mut self,
+        rx: &mut dyn DataLinkReceiver,
+        sender_done: &AtomicBool,
+        halted: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let mut done_at: Option<Instant> = None;
+        let mut next_progress = Instant::now() + PROGRESS_EVERY;
         loop {
             if halted() {
                 return Ok(true);
             }
+            let now = Instant::now();
             if sender_done.load(Ordering::Acquire) {
-                let d = *deadline.get_or_insert_with(|| Instant::now() + wait);
-                if Instant::now() >= d {
+                let done = *done_at.get_or_insert(now);
+                if now >= done + self.cfg.wait
+                    || (!self.cfg.full_wait && self.quiet_since(done, now))
+                {
                     return Ok(false);
                 }
+            }
+            if self.cfg.progress && now >= next_progress {
+                self.show_progress(done_at.is_some());
+                next_progress = now + PROGRESS_EVERY;
             }
             match rx.next() {
                 Ok(frame) => self.handle(frame),
@@ -423,6 +437,32 @@ impl<'a> Receiver<'a> {
                 Err(e) => return Err(e).context("receive failed"),
             }
         }
+    }
+
+    // тишина 3 x max RTT после последнего запроса или ответа.
+    // Не меньше QUIET_MIN, но и не больше wait - он всё равно главный
+    fn quiet_since(&self, done: Instant, now: Instant) -> bool {
+        let quiet = (self.sh.max_rtt() * 3).max(QUIET_MIN).min(self.cfg.wait);
+        let last = self.last_reply.map_or(done, |t| t.max(done));
+        now.duration_since(last) >= quiet
+    }
+
+    fn show_progress(&mut self, listening: bool) {
+        let found = self.answers.len();
+        let line = if listening {
+            format!("rarp: waiting for late replies, {found} answered")
+        } else {
+            let pos = self.sh.position.load(Ordering::Relaxed);
+            format!(
+                "rarp: round {}/{}, {}/{} addresses, {found} answered",
+                (pos >> 32) + 1,
+                u32::from(self.cfg.retries) + 1,
+                pos & 0xffff_ffff,
+                self.targets.len()
+            )
+        };
+        let _ = write!(io::stderr(), "\r\x1b[K{line}");
+        self.progress_shown = true;
     }
 
     fn handle(&mut self, frame: &[u8]) {
@@ -441,9 +481,15 @@ impl<'a> Receiver<'a> {
         let sent = self.sh.sent_at[i].load(Ordering::Acquire);
         if sent == NOT_SENT {
             // ответ раньше вопроса: в таблицу не пускаю, разбираюсь в конце скана
-            self.early.insert((i, r.sender_mac));
+            if self.early.len() < MAX_EARLY {
+                self.early.insert((i, r.sender_mac));
+            } else {
+                self.ignored += 1;
+            }
             return;
         }
+        let now = self.sh.now_ns();
+        self.last_reply = Some(Instant::now());
 
         let mismatch = r.eth_src != r.sender_mac;
         let list = self.answers.entry(i).or_default();
@@ -451,27 +497,35 @@ impl<'a> Receiver<'a> {
             a.mismatch |= mismatch;
             return;
         }
+        if list.len() >= MAX_MACS_PER_IP {
+            self.ignored += 1;
+            return;
+        }
+        let rtt_ns = now.saturating_sub(sent);
+        self.sh.max_rtt_ns.fetch_max(rtt_ns, Ordering::Relaxed);
         list.push(Answer {
             mac: r.sender_mac,
-            rtt: Duration::from_nanos(self.sh.now_ns().saturating_sub(sent)),
+            rtt: Duration::from_nanos(rtt_ns),
+            rtt_exact: self.sh.flags[i].load(Ordering::Relaxed) & RETRIED == 0,
             mismatch,
         });
 
+        let threshold = self.cfg.proxy_threshold;
         let seen = self.by_mac.entry(r.sender_mac).or_default();
         seen.push(i);
-        let just_became_proxy = self.proxy_threshold > 0 && seen.len() == self.proxy_threshold;
+        let just_became_proxy = threshold > 0 && seen.len() == threshold;
 
-        // Ответ прокси - не ответ хоста. Если считать его ответом, повторов не будет,
-        // и хост, чей первый ответ потерялся, так и останется невидимым за прокси.
+        // Ответ прокси за ответ хоста не считаю: иначе хосту не уйдёт повтор,
+        // и если его первый ответ потерялся, он так и останется спрятан за прокси.
         if just_became_proxy {
             // срабатывает один раз на прокси, копия списка тут не страшна
             for j in self.by_mac[&r.sender_mac].clone() {
                 if !self.has_own_answer(j) {
-                    self.sh.answered[j].store(false, Ordering::Relaxed);
+                    self.sh.flags[j].fetch_and(!ANSWERED, Ordering::Relaxed);
                 }
             }
         } else if !self.is_proxy(r.sender_mac) {
-            self.sh.answered[i].store(true, Ordering::Relaxed);
+            self.sh.flags[i].fetch_or(ANSWERED, Ordering::Relaxed);
         }
     }
 
@@ -484,76 +538,10 @@ impl<'a> Receiver<'a> {
     }
 }
 
-// Разбор того, что наловили.
-//
-// Главная засада - proxy ARP: роутер/точка доступа отвечает своим MAC за чужие
-// адреса (Wi-Fi с изоляцией клиентов, некоторые корпоративные сети). Тогда
-// "один MAC на всю подсеть" - это не спуфинг и не баг, а так устроена сеть.
-// Такой MAC выделяю отдельно, а если за адрес ответил ещё и сам хост -
-// показываю хост, а ответ прокси конфликтом не считаю.
-fn analyze(
-    answers: Vec<(Ipv4Addr, Vec<Answer>)>,
-    proxy_threshold: usize,
-) -> (Vec<Host>, Vec<Proxy>) {
-    let mut per_mac: HashMap<Mac, usize> = HashMap::new();
-    for (_, list) in &answers {
-        for a in list {
-            *per_mac.entry(a.mac).or_default() += 1;
-        }
-    }
-
-    let is_proxy = |m: &Mac| proxy_threshold > 0 && per_mac[m] >= proxy_threshold;
-    let mut proxies: Vec<Proxy> = per_mac
-        .iter()
-        .filter(|(m, _)| is_proxy(m))
-        .map(|(&mac, &addresses)| {
-            // answers приходят из HashMap в произвольном порядке - берём min/max
-            let (first, last) = answers
-                .iter()
-                .filter(|(_, l)| l.iter().any(|a| a.mac == mac))
-                .fold(
-                    (Ipv4Addr::BROADCAST, Ipv4Addr::UNSPECIFIED),
-                    |(lo, hi), (ip, _)| (lo.min(*ip), hi.max(*ip)),
-                );
-            Proxy {
-                mac,
-                addresses,
-                first,
-                last,
-            }
-        })
-        .collect();
-    proxies.sort_by(|a, b| b.addresses.cmp(&a.addresses).then(a.mac.cmp(&b.mac)));
-
-    let mut hosts: Vec<Host> = answers
-        .into_iter()
-        .map(|(ip, list)| {
-            // подделанный заголовок считаю и у ответов прокси: поддельный "прокси" - классика MITM
-            let any_mismatch = list.iter().any(|a| a.mismatch);
-            let (real, via_proxy): (Vec<Answer>, Vec<Answer>) =
-                list.into_iter().partition(|a| !is_proxy(&a.mac));
-            let hidden = real.is_empty();
-            let mut picked = if hidden { via_proxy } else { real };
-            let first = picked.remove(0);
-            Host {
-                ip,
-                mac: first.mac,
-                rtt: first.rtt,
-                header_mismatch: any_mismatch,
-                conflicts: picked.iter().map(|a| a.mac).collect(),
-                shared_mac: !hidden && per_mac[&first.mac] > 1,
-                proxied: hidden,
-            }
-        })
-        .collect();
-
-    hosts.sort_unstable_by_key(|h| h.ip);
-    (hosts, proxies)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Proxy;
     use std::sync::mpsc;
 
     const ME: Mac = Mac([0x02, 0xaa, 0, 0, 0, 1]);
@@ -566,6 +554,17 @@ mod tests {
 
     fn mac(n: u8) -> Mac {
         Mac([0x00, 0x11, 0x22, 0x33, 0x44, n])
+    }
+
+    fn settings() -> Settings {
+        Settings {
+            rate: 100_000,
+            retries: 1,
+            wait: Duration::from_millis(50),
+            full_wait: false,
+            proxy_threshold: 8,
+            progress: false,
+        }
     }
 
     // Игрушечная сеть: на каждый запрос отвечают все MAC из таблицы для этого IP.
@@ -615,7 +614,12 @@ mod tests {
         }
     }
 
-    fn scan(net: &[(u8, &[Mac])], targets: &[Ipv4Addr], early: &[Vec<u8>]) -> Report {
+    fn scan_with(
+        net: &[(u8, &[Mac])],
+        targets: &[Ipv4Addr],
+        early: &[Vec<u8>],
+        cfg: &Settings,
+    ) -> Report {
         let (wtx, wrx) = mpsc::channel();
         for f in early {
             wtx.send(f.clone()).unwrap();
@@ -628,15 +632,13 @@ mod tests {
             wire: wrx,
             buf: Vec::new(),
         };
-        let cfg = Settings {
-            rate: 100_000,
-            retries: 1,
-            wait: Duration::from_millis(50),
-            proxy_threshold: 8,
-        };
         Scanner::from_parts(Box::new(tx), Box::new(rx), ME, MY_IP)
-            .run(targets, &cfg, &AtomicBool::new(false))
+            .run(targets, cfg, &AtomicBool::new(false))
             .unwrap()
+    }
+
+    fn scan(net: &[(u8, &[Mac])], targets: &[Ipv4Addr], early: &[Vec<u8>]) -> Report {
+        scan_with(net, targets, early, &settings())
     }
 
     fn range(a: u8, b: u8) -> Vec<Ipv4Addr> {
@@ -655,6 +657,10 @@ mod tests {
         assert!(r.proxies.is_empty());
         assert_eq!(r.suspicious(), 0);
         assert!(r.hosts.iter().all(|h| !h.shared_mac && !h.proxied));
+        assert!(
+            r.hosts.iter().all(|h| h.rtt_exact),
+            "answered on the first try"
+        );
         // повторов живым не шлём: 20 в первом раунде + 17 молчащих во втором
         assert_eq!(r.sent, 37);
     }
@@ -688,21 +694,8 @@ mod tests {
 
         assert_eq!(r.hosts.iter().filter(|h| h.proxied).count(), 18);
         // в таблице: .5, .7 и одна строка за прокси
-        assert_eq!(r.visible().count(), 3);
-    }
-
-    #[test]
-    fn proxy_range_ignores_answer_order() {
-        let a = Answer {
-            mac: GW,
-            rtt: Duration::ZERO,
-            mismatch: false,
-        };
-        let answers = [7, 9, 1, 10, 3, 2, 4, 5, 6, 8]
-            .map(|n| (ip(n), vec![a]))
-            .to_vec();
-        let (_, proxies) = analyze(answers, 8);
-        assert_eq!((proxies[0].first, proxies[0].last), (ip(1), ip(10)));
+        assert_eq!(r.visible(false).count(), 3);
+        assert_eq!(r.visible(true).count(), 20);
     }
 
     #[test]
@@ -755,7 +748,8 @@ mod tests {
             rate: 1000,
             retries: 0,
             wait: Duration::from_secs(30),
-            proxy_threshold: 8,
+            full_wait: true,
+            ..settings()
         };
         let started = Instant::now();
         let r = Scanner::from_parts(Box::new(BrokenTx), Box::new(rx), ME, MY_IP).run(
@@ -806,5 +800,84 @@ mod tests {
         let r = scan(&[], &range(1, 5), &[other_target, own]);
         assert!(r.hosts.is_empty());
         assert_eq!(r.unsolicited, 0);
+    }
+
+    #[test]
+    fn flood_of_fake_macs_is_capped() {
+        // за .1 "отвечают" 100 разных MAC: в отчёт попадает лимит, остальное считается
+        let macs: Vec<Mac> = (0..100).map(|n| Mac([0x00, 0x66, 0, 0, 0, n])).collect();
+        let r = scan(&[(1, &macs)], &range(1, 1), &[]);
+        assert_eq!(r.hosts[0].conflicts.len(), MAX_MACS_PER_IP - 1);
+        assert_eq!(r.ignored, 100 - MAX_MACS_PER_IP as u64);
+    }
+
+    #[test]
+    fn quiet_network_ends_the_scan_before_wait() {
+        let cfg = Settings {
+            wait: Duration::from_secs(5),
+            ..settings()
+        };
+        let started = Instant::now();
+        let r = scan_with(&[(1, &[mac(1)])], &range(1, 3), &[], &cfg);
+        assert_eq!(r.hosts.len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopped after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_shorter_than_quiet_period_is_fine() {
+        let cfg = Settings {
+            wait: Duration::from_millis(10),
+            ..settings()
+        };
+        let r = scan_with(&[(1, &[mac(1)])], &range(1, 3), &[], &cfg);
+        assert_eq!(r.hosts.len(), 1);
+    }
+
+    #[test]
+    fn full_wait_listens_the_whole_time() {
+        let cfg = Settings {
+            wait: Duration::from_millis(600),
+            full_wait: true,
+            ..settings()
+        };
+        let started = Instant::now();
+        scan_with(&[(1, &[mac(1)])], &range(1, 3), &[], &cfg);
+        assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    // Отдельно от сканера: хост отвечает на первый запрос, когда уже ушёл повтор.
+    #[test]
+    fn rtt_after_a_retry_is_marked_inexact() {
+        let flags = [AtomicU8::new(0)];
+        let sent_at = [AtomicU64::new(NOT_SENT)];
+        let sh = Shared {
+            flags: &flags,
+            sent_at: &sent_at,
+            epoch: Instant::now(),
+            max_rtt_ns: AtomicU64::new(0),
+            position: AtomicU64::new(0),
+        };
+        let cfg = settings();
+        let targets = [ip(5)];
+        let mut rcv = Receiver::new(&targets, ME, MY_IP, &cfg, &sh);
+
+        sent_at[0].store(sh.now_ns(), Ordering::Release);
+        flags[0].fetch_or(RETRIED, Ordering::Relaxed);
+        sent_at[0].store(sh.now_ns(), Ordering::Release);
+        rcv.handle(&packet::reply(mac(5), mac(5), ip(5), ME, MY_IP));
+
+        let answers = rcv.into_answers();
+        assert!(!answers[0].1[0].rtt_exact);
+    }
+
+    #[test]
+    fn buffer_grows_with_rate_within_limits() {
+        assert_eq!(read_buffer_size(1000), 1 << 16);
+        assert_eq!(read_buffer_size(100_000), 1 << 18);
+        assert!(read_buffer_size(30_000) > 1 << 16);
     }
 }

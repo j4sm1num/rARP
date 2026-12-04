@@ -38,10 +38,10 @@ fn main() {
         tables[slot].push((value, id));
     }
 
-    // Плотная раскладка, без выравнивания и толстых указателей:
-    //   NAMES       все названия подряд одной строкой
-    //   NAME_ENDS   где кончается i-е название (байтовое смещение)
-    //   Lxx_KEYS    отсортированные префиксы, Lxx_IDS - номер названия для каждого
+    // Dense layout, no padding and no fat pointers:
+    //   NAMES       every name back to back in one string
+    //   NAME_ENDS   byte offset where the i-th name ends
+    //   Lxx_KEYS    sorted prefixes, Lxx_IDS the name number for each of them
     let mut out = String::new();
     let blob: String = names.concat();
     writeln!(out, "pub static NAMES: &str = {blob:?};").unwrap();

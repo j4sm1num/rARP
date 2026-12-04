@@ -23,9 +23,16 @@ const VIRTUAL_PREFIXES: &[&str] = &[
 pub struct Iface {
     pub name: String,
     pub mac: Mac,
-    pub ip: Ipv4Addr,
-    pub net: Ipv4Network,
+    // все IPv4 интерфейса, основной (с маршрутом по умолчанию) первым. Под какой
+    // из них сканировать, решает targets.rs по тому, куда попадают цели
+    pub nets: Vec<Ipv4Network>,
     pub raw: NetworkInterface,
+}
+
+impl Iface {
+    pub fn primary(&self) -> Ipv4Network {
+        self.nets[0]
+    }
 }
 
 pub fn select(name: Option<&str>) -> Result<Iface> {
@@ -45,24 +52,28 @@ pub fn select(name: Option<&str>) -> Result<Iface> {
     let mut candidates = Vec::new();
     let mut fallback_err = None;
     for raw in all {
-        let v4 = ipv4_of(&raw);
-        let routed = src.is_some_and(|s| v4.is_some_and(|n| n.ip() == s));
+        let nets = ipv4_nets(&raw);
+        let routed = src.and_then(|s| nets.iter().position(|n| n.ip() == s));
         // обычный физический интерфейс с адресом - его отказ тоже стоит показать
-        let plausible = v4.is_some()
+        let plausible = !nets.is_empty()
             && !is_virtual(&raw.name)
             && !raw.is_loopback()
             && !raw.is_point_to_point();
-        match check(raw) {
-            Ok(i) if routed => return Ok(i),
-            Ok(i) => candidates.push(i),
+        match (check(raw), routed) {
+            (Ok(mut i), Some(pos)) => {
+                // адрес с маршрутом по умолчанию делаю основным
+                i.nets.swap(0, pos);
+                return Ok(i);
+            }
+            (Ok(i), None) => candidates.push(i),
             // причина отказа для интерфейса с маршрутом - самая полезная подсказка
-            Err(e) if routed => default_err = Some(e),
-            Err(e) if plausible && fallback_err.is_none() => fallback_err = Some(e),
-            Err(_) => {}
+            (Err(e), Some(_)) => default_err = Some(e),
+            (Err(e), None) if plausible && fallback_err.is_none() => fallback_err = Some(e),
+            (Err(_), None) => {}
         }
     }
 
-    candidates.retain(|c| c.net.prefix() < 31);
+    candidates.retain(|c| c.primary().prefix() < 31);
     candidates.sort_by_key(|c| (is_virtual(&c.name), !c.raw.is_running()));
     candidates.into_iter().next().ok_or_else(|| {
         default_err.or(fallback_err).unwrap_or_else(|| {
@@ -98,22 +109,27 @@ fn check(raw: NetworkInterface) -> Result<Iface> {
     if mac == MASKED_MAC {
         bail!("the OS hides the real MAC of {name} from this process (got {mac}), run as root");
     }
-    let net = ipv4_of(&raw).ok_or_else(|| anyhow!("interface {name} has no IPv4 address"))?;
+    let nets = ipv4_nets(&raw);
+    if nets.is_empty() {
+        bail!("interface {name} has no IPv4 address");
+    }
 
     Ok(Iface {
         name,
         mac,
-        ip: net.ip(),
-        net,
+        nets,
         raw,
     })
 }
 
-fn ipv4_of(raw: &NetworkInterface) -> Option<Ipv4Network> {
-    raw.ips.iter().find_map(|n| match n {
-        IpNetwork::V4(v4) if !v4.ip().is_unspecified() => Some(*v4),
-        _ => None,
-    })
+fn ipv4_nets(raw: &NetworkInterface) -> Vec<Ipv4Network> {
+    raw.ips
+        .iter()
+        .filter_map(|n| match n {
+            IpNetwork::V4(v4) if !v4.ip().is_unspecified() => Some(*v4),
+            _ => None,
+        })
+        .collect()
 }
 
 fn default_route_source() -> Option<Ipv4Addr> {
@@ -140,7 +156,12 @@ pub fn print_list() -> io::Result<()> {
         let mac = i
             .mac
             .map_or_else(|| "-".into(), |m| Mac::from(m).to_string());
-        let ip = ipv4_of(&i).map_or_else(|| "-".into(), |n| n.to_string());
+        let nets = ipv4_nets(&i);
+        let ip = match nets.as_slice() {
+            [] => "-".into(),
+            [one] => one.to_string(),
+            [first, rest @ ..] => format!("{first} +{}", rest.len()),
+        };
 
         let mut flags = Vec::new();
         if i.is_up() {

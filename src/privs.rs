@@ -14,20 +14,26 @@ pub struct Dropped {
     pub gid: libc::gid_t,
 }
 
-pub fn drop_root() -> Result<Option<Dropped>> {
+pub fn is_root() -> bool {
     // SAFETY: обычный сисколл без аргументов
-    if unsafe { libc::geteuid() } != 0 {
+    unsafe { libc::geteuid() == 0 }
+}
+
+pub fn drop_root() -> Result<Option<Dropped>> {
+    if !is_root() {
         // не root, но на линуксе может висеть cap_net_raw от setcap
         #[cfg(target_os = "linux")]
         drop_capabilities()?;
         return Ok(None);
     }
 
-    let (uid, gid) = match from_sudo() {
+    let (uid, gid) = match from_real_ids().or_else(from_sudo) {
         Some(ids) => ids,
         None => match from_doas()? {
             Some(ids) => ids,
-            None => lookup_user(c"nobody")?,
+            None => lookup_user(c"nobody").map_err(|e| {
+                e.context("run rarp through sudo or doas, then it switches back to your user")
+            })?,
         },
     };
 
@@ -50,6 +56,13 @@ pub fn drop_root() -> Result<Option<Dropped>> {
     }
 
     Ok(Some(Dropped { uid, gid }))
+}
+
+// setuid-бинарь: euid уже root, а реальный пользователь - тот, кто запустил
+fn from_real_ids() -> Option<(libc::uid_t, libc::gid_t)> {
+    // SAFETY: обычные сисколлы без аргументов
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    (uid != 0 && gid != 0).then_some((uid, gid))
 }
 
 // кто запустил через sudo. sudo из-под root не считается
@@ -80,7 +93,7 @@ fn lookup_user(name: &CStr) -> Result<(libc::uid_t, libc::gid_t)> {
         let pw = libc::getpwnam(name.as_ptr());
         if pw.is_null() {
             bail!(
-                "user {} does not exist, cannot drop root",
+                "user {} does not exist, nobody to drop root to",
                 name.to_string_lossy()
             );
         }

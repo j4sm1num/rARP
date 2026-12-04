@@ -19,9 +19,10 @@ pub fn vendor(mac: Mac) -> Option<&'static str> {
     let m = mac.0;
     let v = u64::from_be_bytes([0, 0, m[0], m[1], m[2], m[3], m[4], m[5]]);
     // самый длинный префикс выигрывает: блоки MA-M/MA-S нарезаны из MA-L.
-    // 48-битный адрес: сдвигом оставляю старшие 36 / 28 / 24 бита
-    #[allow(clippy::cast_possible_truncation)] // после сдвига значения влезают в u32
-    let (k28, k24) = ((v >> 20) as u32, u32::try_from(v >> 24).unwrap());
+    // 48-битный адрес: сдвигом оставляю старшие 36 / 28 / 24 бита.
+    // После сдвига на 20 и больше остаётся не больше 28 бит, в u32 влезает
+    #[allow(clippy::cast_possible_truncation)]
+    let (k28, k24) = ((v >> 20) as u32, (v >> 24) as u32);
     find(&table::L36_KEYS, &table::L36_IDS, v >> 12)
         .or_else(|| find(&table::L28_KEYS, &table::L28_IDS, k28))
         .or_else(|| find(&table::L24_KEYS, &table::L24_IDS, k24))

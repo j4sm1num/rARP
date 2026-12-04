@@ -7,10 +7,11 @@ mod oui;
 mod output;
 mod packet;
 mod privs;
+mod report;
 mod scanner;
 mod targets;
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,15 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 use cli::Args;
-use scanner::{Report, Scanner, Settings};
+use report::Report;
+use scanner::{Scanner, Settings};
+
+// eprintln! паникует при закрытом stderr (`2>&-`), а падать из-за лога глупо
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stderr(), "rarp: {}", format_args!($($arg)*));
+    }};
+}
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -30,7 +39,7 @@ fn main() -> ExitCode {
         Ok(Outcome::Interrupted) => ExitCode::from(130),
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rarp: {e:#}");
+            note!("{e:#}");
             ExitCode::FAILURE
         }
     }
@@ -50,7 +59,7 @@ fn run(args: &Args) -> Result<Outcome> {
     let iface = iface::select(args.interface.as_deref())?;
     let targets = targets::resolve(&args.targets, &iface, args.max_hosts)?;
 
-    let scanner = Scanner::open(&iface)?;
+    let scanner = Scanner::open(&iface, targets.net.ip(), args.rate)?;
     let dropped = privs::drop_root().context("failed to drop privileges")?;
 
     // ctrlc поднимает свой поток, а права надо сбрасывать пока процесс однопоточный
@@ -64,19 +73,20 @@ fn run(args: &Args) -> Result<Outcome> {
     let log = !args.quiet;
     if log {
         if let Some(d) = &dropped {
-            eprintln!("rarp: dropped root, now uid={} gid={}", d.uid, d.gid);
+            note!("dropped root, now uid={} gid={}", d.uid, d.gid);
         }
         if targets.off_link > 0 {
-            eprintln!(
-                "rarp: warning: {} target(s) are outside {} and will only answer via proxy ARP",
-                targets.off_link, iface.net
+            note!(
+                "warning: {} target(s) are outside {} and will only answer via proxy ARP",
+                targets.off_link,
+                targets.net
             );
         }
-        eprintln!(
-            "rarp: {} ({}, {}) -> {} addresses, {} pps, {} retries",
+        note!(
+            "{} ({}, {}) -> {} addresses, {} pps, {} retries",
             iface.name,
             iface.mac,
-            iface.net,
+            targets.net,
             targets.addrs.len(),
             args.rate,
             args.retries
@@ -87,7 +97,9 @@ fn run(args: &Args) -> Result<Outcome> {
         rate: args.rate,
         retries: args.retries,
         wait: Duration::from_millis(args.wait_ms),
+        full_wait: args.full_wait,
         proxy_threshold: args.proxy_threshold,
+        progress: log && io::stderr().is_terminal(),
     };
     let report = scanner.run(&targets.addrs, &settings, &stop)?;
 
@@ -107,8 +119,8 @@ fn run(args: &Args) -> Result<Outcome> {
 
 fn summary(report: &Report, scanned: usize, all: bool) {
     let real = report.hosts.iter().filter(|h| !h.proxied).count();
-    eprintln!(
-        "rarp: {real} host(s) answered themselves, {scanned} addresses, {} requests in {:.2}s{}",
+    note!(
+        "{real} host(s) answered themselves, {scanned} addresses, {} requests in {:.2}s{}",
         report.sent,
         report.elapsed.as_secs_f64(),
         if report.interrupted {
@@ -124,26 +136,37 @@ fn summary(report: &Report, scanned: usize, all: bool) {
             .iter()
             .filter(|h| h.proxied && h.mac == p.mac)
             .count();
-        eprintln!(
-            "rarp: {} answers ARP for {} addresses: proxy ARP (router / Wi-Fi with client isolation).",
-            p.mac, p.addresses
+        note!(
+            "{} answers ARP for {} addresses: proxy ARP (router / Wi-Fi with client isolation).",
+            p.mac,
+            p.addresses
         );
-        eprintln!(
-            "rarp:   {hidden} of them got no reply from the host itself, their real MACs are not visible over ARP{}",
+        note!(
+            "  {hidden} of them got no reply from the host itself, their real MACs are not visible over ARP{}",
             if all { "" } else { " (-a lists them)" }
         );
     }
 
     let suspicious = report.suspicious();
     if suspicious > 0 {
-        eprintln!("rarp: {suspicious} host(s) show signs of ARP spoofing, check the FLAGS column");
+        note!("{suspicious} host(s) show signs of ARP spoofing, check the FLAGS column");
     }
     if report.unsolicited > 0 {
-        eprintln!(
-            "rarp: {} ARP replies arrived before we asked and were not confirmed by the host itself, \
+        note!(
+            "{} ARP replies arrived before we asked and were not confirmed by the host itself, \
              someone may be poisoning caches",
             report.unsolicited
         );
+    }
+    if report.ignored > 0 {
+        note!(
+            "{} replies with yet more MACs for the same address were ignored, \
+             the network looks flooded with fake ARP replies",
+            report.ignored
+        );
+    }
+    if report.hosts.iter().any(|h| !h.rtt_exact) {
+        note!("an RTT marked with > is a lower bound: the host only answered after a retry");
     }
 }
 

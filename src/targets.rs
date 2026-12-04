@@ -14,21 +14,23 @@ use crate::iface::Iface;
 pub struct Targets {
     // по возрастанию, без повторов
     pub addrs: Vec<Ipv4Addr>,
-    // сколько целей вне подсети интерфейса. ответить им может только proxy ARP,
+    // подсеть интерфейса, из которой спрашиваем: в неё попадает больше всего целей
+    pub net: Ipv4Network,
+    // сколько целей вне этой подсети. ответить им может только proxy ARP,
     // так что обычно это опечатка
     pub off_link: usize,
 }
 
 pub fn resolve(specs: &[String], iface: &Iface, limit: u32) -> Result<Targets> {
     let ranges = if specs.is_empty() {
-        if iface.net.prefix() >= 31 {
+        let net = iface.primary();
+        if net.prefix() >= 31 {
             bail!(
-                "{} has no usable subnet ({}), pass targets explicitly",
-                iface.name,
-                iface.net
+                "{} has no usable subnet ({net}), pass targets explicitly",
+                iface.name
             );
         }
-        vec![host_range(iface.net)]
+        vec![host_range(net)]
     } else {
         let mut v = Vec::new();
         for spec in specs.iter().flat_map(|s| s.split(',')) {
@@ -46,21 +48,17 @@ pub fn resolve(specs: &[String], iface: &Iface, limit: u32) -> Result<Targets> {
         bail!("{total} addresses requested, limit is {limit} (raise it with --max-hosts)");
     }
 
-    // себя, сеть и broadcast своей подсети не спрашиваем
-    let own = u32::from(iface.ip);
-    let skip = if iface.net.prefix() <= 30 {
-        [
-            u32::from(iface.net.network()),
-            u32::from(iface.net.broadcast()),
-        ]
-    } else {
-        [own, own]
-    };
+    let net = pick_net(&iface.nets, &ranges);
+    // свои адреса, а ещё сеть и broadcast своей подсети не спрашиваем
+    let mut skip: Vec<u32> = iface.nets.iter().map(|n| u32::from(n.ip())).collect();
+    if net.prefix() <= 30 {
+        skip.extend([u32::from(net.network()), u32::from(net.broadcast())]);
+    }
     // Сортирую и убираю повторы на голых u32: HashSet на миллионах адресов съедает
     // сотни мегабайт, а сканеру и так нужен отсортированный список (бинарный поиск).
     let mut nums: Vec<u32> = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
     for (start, end) in ranges {
-        nums.extend((start..=end).filter(|n| *n != own && !skip.contains(n)));
+        nums.extend((start..=end).filter(|n| !skip.contains(n)));
     }
     nums.sort_unstable();
     nums.dedup();
@@ -70,8 +68,36 @@ pub fn resolve(specs: &[String], iface: &Iface, limit: u32) -> Result<Targets> {
         bail!("nothing to scan");
     }
 
-    let off_link = addrs.iter().filter(|a| !iface.net.contains(**a)).count();
-    Ok(Targets { addrs, off_link })
+    let off_link = addrs.iter().filter(|a| !net.contains(**a)).count();
+    Ok(Targets {
+        addrs,
+        net,
+        off_link,
+    })
+}
+
+// Подсеть, в которую попадает больше всего целей. При равенстве - основная,
+// она идёт первой.
+fn pick_net(nets: &[Ipv4Network], ranges: &[(u32, u32)]) -> Ipv4Network {
+    let inside = |net: &Ipv4Network| -> u64 {
+        let (lo, hi) = (u32::from(net.network()), u32::from(net.broadcast()));
+        ranges
+            .iter()
+            .map(|&(a, b)| {
+                let (a, b) = (a.max(lo), b.min(hi));
+                if a <= b { u64::from(b - a) + 1 } else { 0 }
+            })
+            .sum()
+    };
+    let mut best = nets[0];
+    let mut best_count = inside(&best);
+    for net in &nets[1..] {
+        let count = inside(net);
+        if count > best_count {
+            (best, best_count) = (*net, count);
+        }
+    }
+    best
 }
 
 fn parse(spec: &str) -> Result<(u32, u32)> {
@@ -117,12 +143,14 @@ mod tests {
     use crate::packet::Mac;
 
     fn iface(cidr: &str) -> Iface {
-        let net: Ipv4Network = cidr.parse().unwrap();
+        multi(&[cidr])
+    }
+
+    fn multi(cidrs: &[&str]) -> Iface {
         Iface {
             name: "test0".into(),
             mac: Mac([2, 0, 0, 0, 0, 1]),
-            ip: net.ip(),
-            net,
+            nets: cidrs.iter().map(|c| c.parse().unwrap()).collect(),
             raw: pnet_datalink::NetworkInterface {
                 name: "test0".into(),
                 description: String::new(),
@@ -197,6 +225,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.off_link, 1);
+    }
+
+    #[test]
+    fn secondary_address_is_used_for_its_own_subnet() {
+        let i = multi(&["10.0.0.1/24", "192.168.5.10/24"]);
+
+        let t = resolve(&specs(&["192.168.5.0/24"]), &i, 300).unwrap();
+        assert_eq!(t.net.ip(), Ipv4Addr::new(192, 168, 5, 10));
+        assert_eq!(t.off_link, 0);
+        assert_eq!(t.addrs.len(), 253, "without .0, .255 and our own .10");
+
+        let default = resolve(&[], &i, 300).unwrap();
+        assert_eq!(default.net.ip(), Ipv4Addr::new(10, 0, 0, 1));
     }
 
     #[test]

@@ -654,7 +654,7 @@ mod tests {
         );
         let got: Vec<(Ipv4Addr, Mac)> = r.hosts.iter().map(|h| (h.ip, h.mac)).collect();
         assert_eq!(got, vec![(ip(1), mac(1)), (ip(5), mac(5)), (ip(9), mac(9))]);
-        assert!(r.proxies.is_empty());
+        assert_eq!(r.proxies, []);
         assert_eq!(r.suspicious(), 0);
         assert!(r.hosts.iter().all(|h| !h.shared_mac && !h.proxied));
         assert!(

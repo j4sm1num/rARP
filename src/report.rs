@@ -172,7 +172,7 @@ mod tests {
     fn below_threshold_is_a_shared_mac_not_a_proxy() {
         let answers = (1..=3).map(|n| (ip(n), vec![answer(GW)])).collect();
         let (hosts, proxies) = analyze(answers, 8);
-        assert!(proxies.is_empty());
+        assert_eq!(proxies, []);
         assert!(hosts.iter().all(|h| h.shared_mac && !h.proxied));
     }
 }
